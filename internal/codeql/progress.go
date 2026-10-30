@@ -1,0 +1,251 @@
+package codeql
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gbiagomba/hydraql/v2/internal/report"
+)
+
+// evalLineRe matches CodeQL's per-query progress, which it writes to stderr as
+// "[12/25 eval 124ms] Evaluation done; ...". The denominator is how many rules
+// the query path expands to.
+var evalLineRe = regexp.MustCompile(`^\[(\d+)/(\d+) eval `)
+
+// Progress tracks how many of a run's rules have been evaluated.
+//
+// The count comes from two sources that have to agree. CodeQL reports each
+// rule as it finishes, but it skips that line for a query whose results are
+// already cached, so counting lines alone drifts low on a re-run. Each job
+// therefore reconciles to its full rule count when it finishes, which keeps the
+// total honest even when nothing was evaluated at all.
+type Progress struct {
+	enabled bool
+	redraw  bool // overwrite one line, rather than appending
+	fancy   bool
+
+	totalRules int
+	totalJobs  int
+	start      time.Time
+
+	mu       sync.Mutex
+	done     int
+	doneJobs int
+	jobSeen  map[string]int // job -> rules counted so far
+	jobTotal map[string]int // job -> rules it expands to
+
+	stop chan struct{}
+	wg   sync.WaitGroup
+}
+
+// NewProgress builds a tracker. totalRules may be zero when the rule counts
+// could not be resolved, in which case the display falls back to queries.
+func NewProgress(totalJobs, totalRules int, enabled, verbose bool) *Progress {
+	return &Progress{
+		enabled:    enabled,
+		redraw:     !verbose && isTerminal(os.Stderr),
+		fancy:      isTerminal(os.Stderr),
+		totalRules: totalRules,
+		totalJobs:  totalJobs,
+		start:      time.Now(),
+		jobSeen:    map[string]int{},
+		jobTotal:   map[string]int{},
+		stop:       make(chan struct{}),
+	}
+}
+
+// isTerminal reports whether a file is attached to a character device, which
+// is a good enough proxy for a terminal without taking a dependency.
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// SetJobRules records how many rules a job is expected to run.
+func (p *Progress) SetJobRules(job string, rules int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.jobTotal[job] = rules
+}
+
+// observe records that a job has reached rule n of total.
+func (p *Progress) observe(job string, n, total int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if total > 0 {
+		p.jobTotal[job] = total
+	}
+	if n > p.jobSeen[job] {
+		p.done += n - p.jobSeen[job]
+		p.jobSeen[job] = n
+	}
+}
+
+// FinishJob reconciles a job to its full rule count, covering the rules CodeQL
+// skipped reporting because their results were cached.
+func (p *Progress) FinishJob(job string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.doneJobs++
+	if total, ok := p.jobTotal[job]; ok && total > p.jobSeen[job] {
+		p.done += total - p.jobSeen[job]
+		p.jobSeen[job] = total
+	}
+}
+
+// Writer returns an io.Writer that watches one job's CodeQL stderr for rule
+// progress. Everything written passes through untouched.
+func (p *Progress) Writer(job string) *ProgressWriter {
+	return &ProgressWriter{progress: p, job: job}
+}
+
+// ProgressWriter scans CodeQL's stderr for per-rule progress. It is an
+// io.Writer so it can sit in an io.MultiWriter beside the error buffer.
+type ProgressWriter struct {
+	progress *Progress
+	job      string
+	partial  []byte
+}
+
+func (w *ProgressWriter) Write(b []byte) (int, error) {
+	if w.progress == nil {
+		return len(b), nil
+	}
+	w.partial = append(w.partial, b...)
+	for {
+		idx := strings.IndexByte(string(w.partial), '\n')
+		if idx < 0 {
+			break
+		}
+		line := string(w.partial[:idx])
+		w.partial = w.partial[idx+1:]
+		if m := evalLineRe.FindStringSubmatch(line); m != nil {
+			n, _ := strconv.Atoi(m[1])
+			total, _ := strconv.Atoi(m[2])
+			w.progress.observe(w.job, n, total)
+		}
+	}
+	// Do not let a pathological line grow without bound.
+	if len(w.partial) > 64*1024 {
+		w.partial = w.partial[:0]
+	}
+	return len(b), nil
+}
+
+// Start begins rendering until Stop is called.
+func (p *Progress) Start() {
+	if p == nil || !p.enabled {
+		return
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		interval := 2 * time.Second
+		if !p.redraw {
+			interval = 30 * time.Second // a scrolling log does not want chatter
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.stop:
+				p.clear()
+				return
+			case <-ticker.C:
+				p.render()
+			}
+		}
+	}()
+}
+
+// Stop ends rendering and prints a final line.
+func (p *Progress) Stop() {
+	if p == nil || !p.enabled {
+		return
+	}
+	close(p.stop)
+	p.wg.Wait()
+}
+
+func (p *Progress) clear() {
+	if p.redraw {
+		fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", 100))
+	}
+}
+
+func (p *Progress) render() {
+	p.mu.Lock()
+	done, doneJobs := p.done, p.doneJobs
+	p.mu.Unlock()
+
+	elapsed := time.Since(p.start)
+	line := p.format(done, doneJobs, elapsed)
+	if p.redraw {
+		fmt.Fprintf(os.Stderr, "\r%-100s", line)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s\n", line)
+}
+
+func (p *Progress) format(done, doneJobs int, elapsed time.Duration) string {
+	var b strings.Builder
+
+	if p.totalRules > 0 {
+		pct := float64(done) / float64(p.totalRules)
+		if pct > 1 {
+			pct = 1
+		}
+		if p.fancy {
+			const width = 24
+			filled := int(pct * width)
+			b.WriteString(report.Cyan)
+			b.WriteString("[")
+			b.WriteString(strings.Repeat("█", filled))
+			b.WriteString(strings.Repeat("░", width-filled))
+			b.WriteString("]")
+			b.WriteString(report.Reset)
+			b.WriteString(" ")
+		}
+		fmt.Fprintf(&b, "%3.0f%% %d/%d rules", pct*100, done, p.totalRules)
+		if eta := estimate(pct, elapsed); eta != "" {
+			fmt.Fprintf(&b, " · eta %s", eta)
+		}
+	} else {
+		fmt.Fprintf(&b, "%d rules", done)
+	}
+
+	fmt.Fprintf(&b, " · %d/%d queries · %s elapsed", doneJobs, p.totalJobs, short(elapsed))
+	return b.String()
+}
+
+// estimate projects the remaining time from the rate so far. It stays quiet
+// until enough has completed for the projection to mean anything.
+func estimate(pct float64, elapsed time.Duration) string {
+	if pct < 0.02 || pct >= 1 {
+		return ""
+	}
+	remaining := time.Duration(float64(elapsed) / pct * (1 - pct))
+	return short(remaining)
+}
+
+func short(d time.Duration) string {
+	d = d.Round(time.Second)
+	if h := int(d.Hours()); h > 0 {
+		return fmt.Sprintf("%dh%02dm", h, int(d.Minutes())%60)
+	}
+	if m := int(d.Minutes()); m > 0 {
+		return fmt.Sprintf("%dm%02ds", m, int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("%ds", int(d.Seconds()))
+}

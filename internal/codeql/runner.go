@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,6 +81,7 @@ type RunConfig struct {
 	KillLockProcess  bool
 	SeverityFilter   string
 	StrictSeverity   bool
+	Progress         *Progress
 
 	// Externals are already-validated "pred=file.csv" pairs, forwarded to
 	// `database analyze --external`. Queries that declare an `external`
@@ -129,7 +131,15 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 		return QueryResult{Project: target.Project, CodeQLFormat: codeqlFormat}
 	}
 
-	stopProgress := startProgress(label)
+	jobKey := outFile // unique per query, target and pass
+	defer cfg.Progress.FinishJob(jobKey)
+
+	var stopProgress func()
+	if cfg.Progress != nil && cfg.Progress.enabled {
+		stopProgress = func() {} // the shared progress line replaces the per-query ticker
+	} else {
+		stopProgress = startProgress(label)
+	}
 	tStart := time.Now()
 
 	var queryCtx context.Context
@@ -220,6 +230,7 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 }
 
 func analyzeOnce(ctx context.Context, query, dbPath, format, outFile string, cfg *RunConfig) (ok bool, stderr string, timedOut bool) {
+	jobKey := outFile
 	args := []string{"database", "analyze", dbPath, "--format", format, "--output", outFile}
 	for _, ext := range cfg.Externals {
 		args = append(args, "--external="+ext)
@@ -231,7 +242,11 @@ func analyzeOnce(ctx context.Context, query, dbPath, format, outFile string, cfg
 		fmt.Printf("   cmd: %s\n", strings.Join(cmd.Args, " "))
 	}
 	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	if cfg.Progress != nil {
+		cmd.Stderr = io.MultiWriter(&stderrBuf, cfg.Progress.Writer(jobKey))
+	} else {
+		cmd.Stderr = &stderrBuf
+	}
 	err := cmd.Run()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {

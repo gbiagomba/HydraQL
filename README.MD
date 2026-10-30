@@ -395,6 +395,7 @@ All flags support both a short form (`-X`) and the traditional long form (`--fla
 | `-s`  | `--severity`            | _(none)_  | Filter findings by severity (e.g. `HIGH`, `CRITICAL`)  |
 | `-S`  | `--strict-severity`     | `false`   | Exact severity match (no loose mapping)                |
 | `-f`  | `--fancy`               | `false`   | Colored output + ASCII chart                           |
+|       | `--no-progress`         | `false`   | Disable the rule-level progress line                   |
 | `-v`  | `--verbose`             | `false`   | Verbose command logging and error details              |
 | `-n`  | `--dry-run`             | `false`   | Print every build and analyze command without running any of them |
 | `-P`  | `--pack-install`        | `false`   | Run `codeql pack install` before scanning              |
@@ -424,6 +425,26 @@ All flags support both a short form (`-X`) and the traditional long form (`--fla
 | `-T`  | `--query-timeout`       | `600`     | Per-query timeout in seconds (`0` = no timeout)        |
 | `-N`  | `--no-timeout`          | `false`   | Disable per-query timeout entirely                     |
 | `-V`  | `--version`             | —         | Print version and exit                                 |
+
+### Progress
+
+A suite can hold a hundred rules and run for half an hour, so progress is
+reported against individual rules rather than whole queries:
+
+```
+[*] 2062 rules across 26 query runs
+[███████░░░░░░░░░░░░░░░░]  31% 639/2062 rules · eta 48m12s · 8/26 queries · 21m30s elapsed
+```
+
+The total comes from `codeql resolve queries` on each distinct query path,
+resolved concurrently. Completion is read from the `[N/M eval ...]` lines
+CodeQL writes to stderr as each rule finishes, and each query reconciles to its
+full count when it ends, which covers the rules CodeQL skips reporting because
+their results were cached.
+
+On a terminal the line redraws in place; under `--verbose` or when redirected
+it prints periodically instead. `--no-progress` turns it off, and `--dry-run`
+reports the rule total without running anything.
 
 ### Output
 

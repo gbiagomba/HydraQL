@@ -3,10 +3,12 @@ package codeql
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/gbiagomba/hydraql/v2/internal/report"
 )
@@ -46,6 +48,52 @@ func inferQueryMetadata(queryPath string) (lang, kind string) {
 		kind = strings.ToLower(string(m[1]))
 	}
 	return lang, kind
+}
+
+// CountRules asks CodeQL how many individual rules each query path expands to,
+// so a run can report progress against rules rather than whole suites. A suite
+// can hold a hundred queries, which makes suite-level progress nearly useless
+// on a large database.
+//
+// The lookups run concurrently because each costs about a second, and a path
+// that cannot be resolved simply counts as one rule rather than failing a run
+// that would otherwise work.
+func CountRules(paths []string, verbose bool) map[string]int {
+	counts := map[string]int{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+
+	for _, path := range paths {
+		wg.Add(1)
+		go func(path string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			out, err := exec.Command("codeql", "resolve", "queries", path).Output()
+			n := 0
+			if err == nil {
+				for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+					if strings.TrimSpace(line) != "" {
+						n++
+					}
+				}
+			}
+			if n == 0 {
+				n = 1 // an unresolvable path still runs something
+				if verbose && err != nil {
+					fmt.Printf("%s⚠️  Could not count rules in %s: %v%s\n",
+						report.Yellow, path, err, report.Reset)
+				}
+			}
+			mu.Lock()
+			counts[path] = n
+			mu.Unlock()
+		}(path)
+	}
+	wg.Wait()
+	return counts
 }
 
 // CountGraphQueries reports how many gathered queries are @kind graph.

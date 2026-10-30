@@ -23,7 +23,7 @@ import (
 
 // version is overridable at link time via -X main.version (see Makefile LDFLAGS),
 // so it must stay a var: -X cannot patch a const.
-var version = "2.9.1"
+var version = "2.10.0"
 
 // stringSliceFlag supports repeated --flag value or --flag v1,v2,v3
 type stringSliceFlag []string
@@ -102,6 +102,8 @@ func main() {
 	buildThreads := pflag.IntP("build-threads", "B", 1, "Concurrent database builds")
 	noFollowNested := pflag.Bool("no-follow-nested-symlinks", false,
 		"Do not analyze symlinked directories found inside a source root (they are invisible to CodeQL)")
+	noProgress := pflag.Bool("no-progress", false,
+		"Disable the rule-level progress line")
 	allLangs := pflag.Bool("all-langs", false,
 		"Request every --langs language for every project, even where no source for it was found")
 
@@ -343,6 +345,19 @@ func main() {
 		Externals:        externalArgs,
 	}
 
+	// Count the rules each query path expands to, so progress is reported
+	// against rules rather than whole suites. A suite can hold a hundred
+	// queries, which makes suite-level progress close to meaningless.
+	var uniquePaths []string
+	seenPath := map[string]bool{}
+	for _, pair := range pairs {
+		if !seenPath[pair.Query] {
+			seenPath[pair.Query] = true
+			uniquePaths = append(uniquePaths, pair.Query)
+		}
+	}
+	ruleCounts := codeql.CountRules(uniquePaths, *verbose)
+
 	codeqlFormats := outputPlan.CodeQLFormats()
 	results := make(chan codeql.QueryResult, len(pairs)*len(targets)*len(codeqlFormats))
 	workerSem := make(chan struct{}, *threads)
@@ -352,6 +367,27 @@ func main() {
 	// `database analyze --format` takes a single value. A pass only runs the
 	// queries its writer can consume.
 	queriesPerPass := map[string]int{}
+	totalJobs, totalRules := 0, 0
+	for _, cf := range codeqlFormats {
+		wantGraph := codeql.IsGraphFormat(cf)
+		for _, target := range targets {
+			for _, pair := range pairs {
+				if pair.Lang == target.Lang && pair.IsGraph() == wantGraph {
+					totalJobs++
+					totalRules += ruleCounts[pair.Query]
+				}
+			}
+		}
+	}
+
+	progress := codeql.NewProgress(totalJobs, totalRules, !*noProgress && !*dryRun, *verbose)
+	runCfg.Progress = progress
+	if totalRules > 0 {
+		fmt.Printf("%s[*]%s %d rules across %d query runs\n",
+			report.Magenta, report.Reset, totalRules, totalJobs)
+	}
+	progress.Start()
+
 	var wg sync.WaitGroup
 	for _, cf := range codeqlFormats {
 		wantGraph := codeql.IsGraphFormat(cf)
@@ -376,6 +412,7 @@ func main() {
 		wg.Wait()
 		close(results)
 	}()
+	defer progress.Stop()
 
 	// Group each pass's per-query files so every report merges only the files
 	// written in its own format.
@@ -403,6 +440,8 @@ func main() {
 		perQueryCounts = append(perQueryCounts, r.Findings)
 	}
 
+	progress.Stop()
+
 	// A dry run has nothing to merge, and writing empty reports would litter
 	// the working directory.
 	if *dryRun {
@@ -410,8 +449,8 @@ func main() {
 		for _, n := range queriesPerPass {
 			total += n
 		}
-		fmt.Printf("\nDry run: would run %d analyze call(s) across %d database(s) for %s.\n",
-			total, len(targets), outputPlan.Describe())
+		fmt.Printf("\nDry run: would run %d analyze call(s) (%d rules) across %d database(s) for %s.\n",
+			total, totalRules, len(targets), outputPlan.Describe())
 		cleanTmp(tmpDir)
 		os.Exit(0)
 	}

@@ -2,6 +2,21 @@
 
 All notable changes to **HydraQL** will be documented in this file.
 
+## [2.10.0] - 2026-10-30
+### Added
+- **Rule-level progress.** A long run previously showed only a per-query elapsed ticker, which says little when one `.qls` suite can hold a hundred rules and take half an hour. Progress is now reported against individual rules:
+
+  ```
+  [*] 2062 rules across 26 query runs
+  [███████░░░░░░░░░░░░░░░░]  31% 639/2062 rules · eta 48m12s · 8/26 queries · 21m30s elapsed
+  ```
+
+  The total comes from `codeql resolve queries` per distinct query path, run concurrently so resolving 26 suites takes about seven seconds. Completion is read from the `[N/M eval ...]` lines CodeQL writes to stderr as each rule finishes.
+
+  Those two sources have to agree, because CodeQL prints no evaluation line for a query whose results are already cached; counting lines alone drifts low on a re-run, and a fully cached job would report nothing at all. Each job therefore reconciles to its full rule count when it finishes, so the tally stays honest either way.
+
+  On a terminal the line redraws in place every two seconds; under `--verbose`, or when output is redirected, it prints a plain line every thirty seconds instead of fighting the log. `--no-progress` turns it off, and `--dry-run` reports the rule total without running anything.
+
 ## [2.9.1] - 2026-10-30
 ### Fixed
 - **`--dry-run` ran the entire scan.** The flag is documented as "List actions without running CodeQL" and the build phase honored it, but the scan phase never did: `DryRun` was read in exactly one place, to gate a finalize retry, so every query executed for real. Previewing a run was therefore as expensive as performing it, and on a large database that is an expensive surprise rather than a preview. The defect predates the Go rewrite and is present in the legacy Python implementation too.
