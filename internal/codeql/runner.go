@@ -120,6 +120,15 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 		fmt.Printf("%s🌐 %s%s\n", report.Cyan, label, report.Reset)
 	}
 
+	// --dry-run must not analyze. Only the build phase honored it before, so a
+	// dry run still executed every query, which on a large database is an
+	// expensive surprise rather than a preview.
+	if cfg.DryRun {
+		fmt.Printf("  [dry-run] codeql database analyze %s --format %s --output %s %s\n",
+			dbPath, codeqlFormat, outFile, query)
+		return QueryResult{Project: target.Project, CodeQLFormat: codeqlFormat}
+	}
+
 	stopProgress := startProgress(label)
 	tStart := time.Now()
 

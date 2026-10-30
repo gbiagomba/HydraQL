@@ -2,6 +2,14 @@
 
 All notable changes to **HydraQL** will be documented in this file.
 
+## [2.9.1] - 2026-10-30
+### Fixed
+- **`--dry-run` ran the entire scan.** The flag is documented as "List actions without running CodeQL" and the build phase honored it, but the scan phase never did: `DryRun` was read in exactly one place, to gate a finalize retry, so every query executed for real. Previewing a run was therefore as expensive as performing it, and on a large database that is an expensive surprise rather than a preview. The defect predates the Go rewrite and is present in the legacy Python implementation too.
+
+  `RunQuery` now prints the `codeql database analyze` invocation and returns without analyzing, and a dry run reports the plan and exits before merging rather than writing empty report files into the working directory.
+
+  Measured against a 10,052,360-line JavaScript database plus a Python one and 113 query suites: previewing now takes 2 seconds and reports 26 analyze calls across 2 databases.
+
 ## [2.9.0] - 2026-10-23
 ### Added
 - **Nested symlinks are followed instead of only reported.** 2.8.0 warned that CodeQL cannot see symlinked directories inside a source root; a warning still left the user to split the run by hand. Each one now becomes a project of its own, named after its path within the root (`hz/nimbus-editor` becomes `hz-nimbus-editor`), so a single `--source-dir .` reaches everything. Links resolving inside the same root, and repeats of a target already covered, are skipped. `--no-follow-nested-symlinks` restores the warn-only behavior.

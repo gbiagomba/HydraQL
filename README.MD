@@ -396,7 +396,7 @@ All flags support both a short form (`-X`) and the traditional long form (`--fla
 | `-S`  | `--strict-severity`     | `false`   | Exact severity match (no loose mapping)                |
 | `-f`  | `--fancy`               | `false`   | Colored output + ASCII chart                           |
 | `-v`  | `--verbose`             | `false`   | Verbose command logging and error details              |
-| `-n`  | `--dry-run`             | `false`   | Print commands without executing                       |
+| `-n`  | `--dry-run`             | `false`   | Print every build and analyze command without running any of them |
 | `-P`  | `--pack-install`        | `false`   | Run `codeql pack install` before scanning              |
 | `-m`  | `--allow-missing-db`    | `false`   | Continue if some DBs are missing or unfinalized        |
 | `-x`  | `--suite-only`          | `false`   | Run only `.qls` suites; skip individual `.ql` files    |
