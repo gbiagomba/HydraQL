@@ -232,6 +232,17 @@ Directories that are never source projects (`node_modules`, `dist`, `build`,
 `reports`, and similar) are skipped by default. Pass `--exclude` to replace that
 list, or `--exclude ""` to disable it.
 
+#### Narrowing a run
+
+`--query-dir` takes a single `.ql` or `.qls` path as well as a directory, which
+is the quick way to test one suite instead of waiting for a full sweep:
+
+```bash
+hydraql -d ./cqlDB -l javascript \
+  -q ~/Git/codeql/javascript/ql/src/codeql-suites/javascript-security-extended.qls \
+  --no-timeout -o all -f
+```
+
 #### Compiled languages
 
 JavaScript/TypeScript, Python, and Ruby extract without being built. Java and
@@ -389,8 +400,8 @@ All flags support both a short form (`-X`) and the traditional long form (`--fla
 |-------|-------------------------|-----------|--------------------------------------------------------|
 | `-d`  | `--db-root`             | `cqlDB`   | Root of CodeQL databases (see [Database Layouts](#database-layouts)) |
 | `-l`  | `--langs`               | `java,javascript,typescript,python` | Comma-separated languages to scan |
-| `-q`  | `--query-dir`           | `~/Git/codeql` | Query directory (repeat or comma-separate for multiple) |
-| `-t`  | `--threads`             | `6`       | Parallel worker count (alias: `--parallel`)            |
+| `-q`  | `--query-dir`           | `~/Git/codeql` | Query directory, or a single `.ql` / `.qls` path (repeat or comma-separate) |
+| `-t`  | `--threads`             | `6`       | Concurrent databases (capped at the database count)    |
 | `-o`  | `--output-format`       | `csv`     | Output formats, comma-separated: `all`, `csv`, `json`, `sarif`, or a CodeQL format passed straight through |
 | `-s`  | `--severity`            | _(none)_  | Filter findings by severity (e.g. `HIGH`, `CRITICAL`)  |
 | `-S`  | `--strict-severity`     | `false`   | Exact severity match (no loose mapping)                |
@@ -422,9 +433,35 @@ All flags support both a short form (`-X`) and the traditional long form (`--fla
 |       | `--all-langs`           | `false`   | Request every `--langs` language per project, even with no source for it |
 |       | `--external`            | _(none)_  | External predicate data as `predicate=file.csv` (repeat for several) |
 | `-B`  | `--build-threads`       | `1`       | Concurrent database builds                             |
-| `-T`  | `--query-timeout`       | `600`     | Per-query timeout in seconds (`0` = no timeout)        |
+| `-T`  | `--query-timeout`       | `600`     | Per-query **analysis** timeout in seconds (`0` = none); excludes time spent queued |
 | `-N`  | `--no-timeout`          | `false`   | Disable per-query timeout entirely                     |
 | `-V`  | `--version`             | —         | Print version and exit                                 |
+
+### Scheduling and timeouts
+
+CodeQL's IMB cache locking admits one analyzer per database at a time, so
+HydraQL gives each database a worker that runs its queries in order.
+`--threads` bounds how many **databases** run at once, and is capped at the
+database count:
+
+```
+[*] 2 database(s), so --threads 6 will use 2; a database admits one query at a time
+```
+
+`--query-timeout` bounds **analysis**, not the time a query spends queued behind
+its database. That distinction matters: with twelve suites sharing one database
+and a 1800-second cap, a deadline that started at enqueue time left eleven of
+them cancelled on arrival having analyzed nothing, and the run reported no error
+beyond a line in `hydraql_failures.log`. Timeout messages report the two
+separately:
+
+```
+TIMEOUT after 1800s of analysis (4210s queued): .../javascript-lgtm-full.qls
+```
+
+Sizing it still needs judgement. A 200-rule suite against ten million lines can
+run for hours, so `--no-timeout` is often the right answer for a first sweep,
+with a measured value applied afterwards.
 
 ### Progress
 

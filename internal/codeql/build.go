@@ -822,6 +822,12 @@ func runCreate(ctx context.Context, p Project, j createJob, cfg *BuildConfig) bo
 	start := time.Now()
 
 	cmd := exec.CommandContext(buildCtx, "codeql", args...)
+	// Same reasoning as the analyze path: the launcher forks a JVM, so a
+	// cancelled build must signal the group to actually stop.
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.WaitDelay = 15 * time.Second
+
 	var errBuf bytes.Buffer
 	if cfg.Verbose {
 		fmt.Printf("   cmd: %s\n", strings.Join(cmd.Args, " "))

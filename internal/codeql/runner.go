@@ -89,6 +89,46 @@ type RunConfig struct {
 	Externals []string
 }
 
+// packInstallOnce keeps concurrent failures from launching one
+// `codeql pack install` each. A suite-heavy run can fail the same way a dozen
+// times at once.
+var packInstallOnce sync.Once
+
+// MissingQueryPack reports whether a failure was a missing query pack rather
+// than a problem with the query or the database. CodeQL words this two ways
+// depending on where resolution failed.
+func MissingQueryPack(stderr string) bool {
+	return strings.Contains(stderr, "was not found in the pack download cache") ||
+		(strings.Contains(stderr, "QL pack") && strings.Contains(stderr, "cannot be found"))
+}
+
+// installPacksOnce runs `codeql pack install` a single time per process.
+func installPacksOnce(verbose bool) {
+	packInstallOnce.Do(func() {
+		cmd := exec.Command("codeql", "pack", "install")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			fmt.Printf("%s⚠️  codeql pack install failed; pass --pack-install before the run to see why%s\n",
+				report.Yellow, report.Reset)
+			if verbose {
+				fmt.Printf("%s", string(out[:min(len(out), 800)]))
+			}
+			return
+		}
+		fmt.Printf("  ✅ Query packs installed\n")
+	})
+}
+
+// analysisContext returns the context one analysis attempt runs under.
+// --query-timeout bounds analysis only, so the deadline starts here rather than
+// when the query was queued.
+func (c *RunConfig) analysisContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if c.QueryTimeout > 0 {
+		return context.WithTimeout(parent, time.Duration(c.QueryTimeout)*time.Second)
+	}
+	return context.WithCancel(parent)
+}
+
 // QueryResult is the output of a single RunQuery call.
 type QueryResult struct {
 	Project      string
@@ -142,34 +182,51 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 	}
 	tStart := time.Now()
 
-	var queryCtx context.Context
-	var cancel context.CancelFunc
-	if cfg.QueryTimeout > 0 {
-		queryCtx, cancel = context.WithTimeout(ctx, time.Duration(cfg.QueryTimeout)*time.Second)
-	} else {
-		queryCtx, cancel = context.WithCancel(ctx)
-	}
-
 	result := func() QueryResult {
-		defer cancel()
-
+		// Queries on one database are serialized, because CodeQL's own IMB
+		// cache locking does not permit two analyzers at once. That wait must
+		// happen before the deadline is set: --query-timeout is a budget for
+		// analysis, and a query that spends it queueing is killed on arrival
+		// having analyzed nothing. Twelve suites sharing one database once lost
+		// every finding to exactly that.
 		acquireDB(dbPath)
 		defer releaseDB(dbPath)
+		queued := time.Since(tStart)
+		cfg.Progress.StartJob()
 
 		// Pre-query lock sweep
 		HandleCacheLocks(dbPath, cfg.UnlockCache, cfg.CheckLockProcess, cfg.KillLockProcess, cfg.Verbose)
 
-		ok, stderr, timedOut := analyzeOnce(queryCtx, query, dbPath, codeqlFormat, outFile, cfg)
+		// Each attempt gets its own deadline. A retry after a finalize or a
+		// lock sweep is fresh work, so it should not inherit a partly spent
+		// budget.
+		analysis := time.Duration(0)
+		attempt := func() (bool, string, bool) {
+			actx, cancel := cfg.analysisContext(ctx)
+			defer cancel()
+			start := time.Now()
+			ok, stderr, timedOut := analyzeOnce(actx, query, dbPath, codeqlFormat, outFile, cfg)
+			analysis = time.Since(start)
+			return ok, stderr, timedOut
+		}
 
-		if timedOut {
-			elapsed := int(time.Since(tStart).Seconds())
-			appendLog("hydraql_failures.log", fmt.Sprintf("TIMEOUT after %ds: %s on %s\n", elapsed, query, lang))
+		reportTimeout := func() QueryResult {
+			appendLog("hydraql_failures.log", fmt.Sprintf(
+				"TIMEOUT after %ds of analysis (%ds queued): %s on %s\n",
+				int(analysis.Seconds()), int(queued.Seconds()), query, lang))
 			if cfg.Fancy {
-				fmt.Printf("\n%s⏱  Timed out after %ds:%s %s\n", report.Yellow, elapsed, report.Reset, filepath.Base(query))
+				fmt.Printf("\n%s⏱  Timed out after %ds of analysis:%s %s\n",
+					report.Yellow, int(analysis.Seconds()), report.Reset, filepath.Base(query))
 			} else {
-				fmt.Printf("TIMEOUT after %ds: %s\n", elapsed, label)
+				fmt.Printf("TIMEOUT after %ds of analysis: %s\n", int(analysis.Seconds()), label)
 			}
 			return QueryResult{TimedOut: true}
+		}
+
+		ok, stderr, timedOut := attempt()
+
+		if timedOut {
+			return reportTimeout()
 		}
 
 		if !ok {
@@ -186,18 +243,16 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 				DeleteLocks(dbPath, cfg.Verbose)
 				retried = true
 			}
+			if MissingQueryPack(stderr) {
+				fmt.Printf("  ↻ Query pack missing for %s, installing then retry…\n", filepath.Base(query))
+				installPacksOnce(cfg.Verbose)
+				retried = true
+			}
 			if retried {
 				time.Sleep(250 * time.Millisecond)
-				ok, stderr, timedOut = analyzeOnce(queryCtx, query, dbPath, codeqlFormat, outFile, cfg)
+				ok, stderr, timedOut = attempt()
 				if timedOut {
-					elapsed := int(time.Since(tStart).Seconds())
-					appendLog("hydraql_failures.log", fmt.Sprintf("TIMEOUT after %ds: %s on %s\n", elapsed, query, lang))
-					if cfg.Fancy {
-						fmt.Printf("\n%s⏱  Timed out after %ds:%s %s\n", report.Yellow, elapsed, report.Reset, filepath.Base(query))
-					} else {
-						fmt.Printf("TIMEOUT after %ds: %s\n", elapsed, label)
-					}
-					return QueryResult{TimedOut: true}
+					return reportTimeout()
 				}
 			}
 		}
@@ -238,6 +293,17 @@ func analyzeOnce(ctx context.Context, query, dbPath, format, outFile string, cfg
 	args = append(args, query)
 
 	cmd := exec.CommandContext(ctx, "codeql", args...)
+
+	// A timeout has to actually stop the work. The codeql launcher forks a JVM
+	// instead of exec'ing it, so cancelling the context killed only the shell:
+	// the JVM kept running and kept the stderr pipe open, so Wait blocked until
+	// it finished anyway. A 120-second budget was observed returning after 240
+	// and 499 seconds for that reason. Killing the process group stops the JVM
+	// too, and WaitDelay bounds the wait if anything still holds a pipe.
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.WaitDelay = 15 * time.Second
+
 	if verbose := cfg.Verbose; verbose {
 		fmt.Printf("   cmd: %s\n", strings.Join(cmd.Args, " "))
 	}

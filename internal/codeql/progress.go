@@ -36,6 +36,7 @@ type Progress struct {
 	mu       sync.Mutex
 	done     int
 	doneJobs int
+	running  int
 	jobSeen  map[string]int // job -> rules counted so far
 	jobTotal map[string]int // job -> rules it expands to
 
@@ -64,6 +65,18 @@ func NewProgress(totalJobs, totalRules int, enabled, verbose bool) *Progress {
 func isTerminal(f *os.File) bool {
 	info, err := f.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// StartJob marks a job as actively analyzing, as opposed to queued behind the
+// per-database lock. Without this the progress line cannot show that most of a
+// run is waiting, which is how a queueing pathology stays invisible.
+func (p *Progress) StartJob() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.running++
+	p.mu.Unlock()
 }
 
 // SetJobRules records how many rules a job is expected to run.
@@ -98,6 +111,9 @@ func (p *Progress) FinishJob(job string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.doneJobs++
+	if p.running > 0 {
+		p.running--
+	}
 	if total, ok := p.jobTotal[job]; ok && total > p.jobSeen[job] {
 		p.done += total - p.jobSeen[job]
 		p.jobSeen[job] = total
@@ -186,11 +202,14 @@ func (p *Progress) clear() {
 
 func (p *Progress) render() {
 	p.mu.Lock()
-	done, doneJobs := p.done, p.doneJobs
+	done, doneJobs, running := p.done, p.doneJobs, p.running
 	p.mu.Unlock()
 
 	elapsed := time.Since(p.start)
 	line := p.format(done, doneJobs, elapsed)
+	if queued := p.totalJobs - doneJobs - running; queued > 0 || running > 0 {
+		line += fmt.Sprintf(" · %d running, %d queued", running, queued)
+	}
 	if p.redraw {
 		fmt.Fprintf(os.Stderr, "\r%-100s", line)
 		return

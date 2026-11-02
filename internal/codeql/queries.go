@@ -119,6 +119,24 @@ func GatherQueries(queryDirs, langs []string, suiteOnly, verbose bool) []QueryPa
 
 	for _, qdir := range queryDirs {
 		info, err := os.Stat(qdir)
+
+		// A single .ql or .qls path is accepted as well as a directory.
+		// Narrowing a run to one suite is the usual way to test a change
+		// without waiting for a full sweep, and silently ignoring the path
+		// made that impossible.
+		if err == nil && !info.IsDir() {
+			ext := strings.ToLower(filepath.Ext(qdir))
+			if ext == ".ql" || ext == ".qls" {
+				if !seen[qdir] {
+					seen[qdir] = true
+					collected = append(collected, qdir)
+				}
+				continue
+			}
+			fmt.Printf("%s⚠️  Not a query, suite or directory:%s %s\n", report.Yellow, report.Reset, qdir)
+			continue
+		}
+
 		if err != nil || !info.IsDir() {
 			if verbose {
 				fmt.Printf("%s⚠️  Query dir does not exist:%s %s\n", report.Yellow, report.Reset, qdir)

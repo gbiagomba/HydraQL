@@ -23,7 +23,7 @@ import (
 
 // version is overridable at link time via -X main.version (see Makefile LDFLAGS),
 // so it must stay a var: -X cannot patch a const.
-var version = "2.10.0"
+var version = "2.11.0"
 
 // stringSliceFlag supports repeated --flag value or --flag v1,v2,v3
 type stringSliceFlag []string
@@ -360,22 +360,43 @@ func main() {
 
 	codeqlFormats := outputPlan.CodeQLFormats()
 	results := make(chan codeql.QueryResult, len(pairs)*len(targets)*len(codeqlFormats))
-	workerSem := make(chan struct{}, *threads)
 	ctx := context.Background()
 
+	// Work is grouped per database, because CodeQL's IMB cache locking admits
+	// one analyzer per database at a time. The previous flat fan-out let jobs
+	// occupy worker slots while blocked on that lock, which capped real
+	// parallelism at the database count anyway and, with --query-timeout set,
+	// burned each waiting job's budget until it was killed having analyzed
+	// nothing.
+	//
 	// Each distinct CodeQL format is its own analyze pass, because
-	// `database analyze --format` takes a single value. A pass only runs the
-	// queries its writer can consume.
+	// `database analyze --format` takes a single value, and a pass only runs
+	// the queries its writer can consume.
+	type job struct {
+		query        codeql.QueryPair
+		target       codeql.ScanTarget
+		codeqlFormat string
+	}
+	queue := map[string][]job{}
+	var dbOrder []string
 	queriesPerPass := map[string]int{}
 	totalJobs, totalRules := 0, 0
+
 	for _, cf := range codeqlFormats {
 		wantGraph := codeql.IsGraphFormat(cf)
 		for _, target := range targets {
 			for _, pair := range pairs {
-				if pair.Lang == target.Lang && pair.IsGraph() == wantGraph {
-					totalJobs++
-					totalRules += ruleCounts[pair.Query]
+				if pair.Lang != target.Lang || pair.IsGraph() != wantGraph {
+					continue
 				}
+				totalJobs++
+				totalRules += ruleCounts[pair.Query]
+				queriesPerPass[cf]++
+				if _, seen := queue[target.DBPath]; !seen {
+					dbOrder = append(dbOrder, target.DBPath)
+				}
+				queue[target.DBPath] = append(queue[target.DBPath],
+					job{query: pair, target: target, codeqlFormat: cf})
 			}
 		}
 	}
@@ -386,26 +407,35 @@ func main() {
 		fmt.Printf("%s[*]%s %d rules across %d query runs\n",
 			report.Magenta, report.Reset, totalRules, totalJobs)
 	}
+
+	// More workers than databases cannot help, so say so rather than implying
+	// the extra threads do something.
+	workers := *threads
+	if workers > len(dbOrder) {
+		if len(dbOrder) > 0 && (*verbose || *fancy) {
+			fmt.Printf("%s[*]%s %d database(s), so --threads %d will use %d; "+
+				"a database admits one query at a time\n",
+				report.Magenta, report.Reset, len(dbOrder), *threads, len(dbOrder))
+		}
+		workers = len(dbOrder)
+	}
+	if workers < 1 {
+		workers = 1
+	}
 	progress.Start()
 
+	dbSem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
-	for _, cf := range codeqlFormats {
-		wantGraph := codeql.IsGraphFormat(cf)
-		for _, target := range targets {
-			for _, pair := range pairs {
-				if pair.Lang != target.Lang || pair.IsGraph() != wantGraph {
-					continue
-				}
-				queriesPerPass[cf]++
-				wg.Add(1)
-				go func(q codeql.QueryPair, t codeql.ScanTarget, cf string) {
-					defer wg.Done()
-					workerSem <- struct{}{}
-					defer func() { <-workerSem }()
-					results <- codeql.RunQuery(ctx, q.Query, t, cf, tmpDir, runCfg)
-				}(pair, target, cf)
+	for _, dbPath := range dbOrder {
+		wg.Add(1)
+		go func(jobs []job) {
+			defer wg.Done()
+			dbSem <- struct{}{}
+			defer func() { <-dbSem }()
+			for _, j := range jobs {
+				results <- codeql.RunQuery(ctx, j.query.Query, j.target, j.codeqlFormat, tmpDir, runCfg)
 			}
-		}
+		}(queue[dbPath])
 	}
 
 	go func() {

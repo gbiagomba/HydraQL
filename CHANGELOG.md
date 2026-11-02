@@ -2,6 +2,29 @@
 
 All notable changes to **HydraQL** will be documented in this file.
 
+## [2.11.0] - 2026-11-02
+### Fixed
+- **`--query-timeout` was consumed by queueing, which silently dropped every finding for a language.** A run over a 10,052,360-line JavaScript database and a Python one returned 28,452 findings, all Python and not one JavaScript or TypeScript, with no error at the top level. `hydraql_failures.log` held 12 TIMEOUT entries, exactly the 12 JavaScript suites, reporting 5451s and 18469s elapsed against the `--query-timeout 1800` that was set.
+
+  Overrunning a cap by 10x is not possible by running too long, only by waiting. The deadline was created before `acquireDB`, which serializes queries per database because CodeQL's IMB cache locking admits one analyzer at a time. One suite analyzed while eleven queued, each spending its budget idle, and each was cancelled the moment it reached the analyzer, having examined nothing. The reported elapsed measured the wait rather than the work.
+
+  The deadline is now created after the database lock is held, so it bounds analysis only. Each retry after a finalize or a lock sweep gets a fresh budget, since that is new work. Timeout messages report analysis time and queue time separately, so the log says which actually ran long.
+
+  The defect predates the Go rewrite: the per-database lock arrived in 1.7.2 and the per-query timeout in 1.8.0, and the interaction has been latent since. It only turns fatal when one database has many queries, which is what a suite-heavy run against a large codebase looks like.
+
+  Verified on the database that exposed it: one JavaScript suite now returns **776 findings** where the previous run returned none.
+- **A timeout never actually stopped CodeQL.** Fixing the deadline revealed this: a 120-second budget was observed returning after 240 and 499 seconds of "analysis". The `codeql` launcher is a shell script that *forks* a JVM rather than exec'ing it, so cancelling the context killed only the shell. The JVM kept running, kept the inherited stderr pipe open, and `Wait` blocked until it finished of its own accord, which is also why the machine stayed busy after a query was declared timed out.
+
+  Analyze and build commands now run in their own process group, which is signalled as a whole on cancellation, with a `WaitDelay` bounding the wait if anything still holds a pipe. Process groups are POSIX-only, so the Windows build keeps a direct kill plus the same `WaitDelay` (`internal/codeql/proc_unix.go`, `internal/codeql/proc_windows.go`).
+- **`--query-dir` silently ignored a single query or suite file.** Only directories were accepted, so narrowing a run to one `.qls` to test something reported "No queries found" rather than explaining itself. A `.ql` or `.qls` path is now accepted directly, and any other file type is reported instead of skipped.
+
+### Changed
+- **Work is scheduled per database rather than as a flat fan-out.** A worker slot used to be taken before the database lock, so a blocked job held a thread while waiting. Real parallelism was capped at the database count regardless of `--threads`, and the surplus workers did nothing but burn deadlines. Each database now has one worker running its own queue in order, and `--threads` bounds how many databases run at once, which is the only parallelism the lock permits. When `--threads` exceeds the database count, the run says so rather than implying the extra threads help.
+- The progress line shows how many queries are running versus queued, so a queueing backlog is visible rather than silent.
+
+### Added
+- **Missing query packs are installed and the query retried.** Six Python suites in the same run failed with `Pack 'codeql/python-all@7.1.2' was not found in the pack download cache` and `The QL pack 'codeql/python-queries' ... cannot be found`. Both phrasings are now recognized, `codeql pack install` runs once per process (guarded, so a dozen concurrent failures do not trigger a dozen installs), and the query is retried. This joins the existing recoveries for an unfinalized database and for IMB cache locks; `--pack-install` keeps its meaning as the up-front opt-in.
+
 ## [2.10.0] - 2026-10-30
 ### Added
 - **Rule-level progress.** A long run previously showed only a per-query elapsed ticker, which says little when one `.qls` suite can hold a hundred rules and take half an hour. Progress is now reported against individual rules:
