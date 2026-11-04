@@ -87,12 +87,89 @@ type RunConfig struct {
 	// `database analyze --external`. Queries that declare an `external`
 	// predicate cannot evaluate without them.
 	Externals []string
+
+	// CodeQLThreads and CodeQLRAM are CodeQL's own evaluation limits, passed
+	// as -j and -M. CodeQL defaults to a single evaluation thread, so without
+	// these one analysis uses one core no matter how many the machine has.
+	// Zero means "let CodeQL decide".
+	CodeQLThreads int
+	CodeQLRAM     int
 }
 
-// packInstallOnce keeps concurrent failures from launching one
-// `codeql pack install` each. A suite-heavy run can fail the same way a dozen
-// times at once.
-var packInstallOnce sync.Once
+// Running CodeQL commands, so they can be stopped when HydraQL is signalled.
+//
+// v2.11.0 made a cancelled *query* kill its process group, but nothing covered
+// HydraQL itself being killed: SIGINT or SIGTERM ended the parent and left the
+// codeql shell wrapper and its JVM reparented to init, running forever. One
+// such orphan was found still burning a core 12.5 hours after the run that
+// spawned it had been killed, and every retry added another.
+var (
+	childMu  sync.Mutex
+	children = map[int]*exec.Cmd{}
+	childSeq int
+)
+
+func registerChild(cmd *exec.Cmd) int {
+	childMu.Lock()
+	defer childMu.Unlock()
+	childSeq++
+	children[childSeq] = cmd
+	return childSeq
+}
+
+func unregisterChild(id int) {
+	childMu.Lock()
+	defer childMu.Unlock()
+	delete(children, id)
+}
+
+// KillAllChildren stops every running CodeQL process group and reports how
+// many it signalled. SIGKILL on HydraQL cannot be trapped, so that case still
+// orphans; everything catchable is covered.
+func KillAllChildren() int {
+	childMu.Lock()
+	running := make([]*exec.Cmd, 0, len(children))
+	for _, cmd := range children {
+		running = append(running, cmd)
+	}
+	children = map[int]*exec.Cmd{}
+	childMu.Unlock()
+
+	killed := 0
+	for _, cmd := range running {
+		if err := killProcessTree(cmd); err == nil {
+			killed++
+		}
+	}
+	return killed
+}
+
+// packInstalled records which pack roots have already had an install
+// attempted, so a dozen concurrent failures in one pack trigger one install.
+var (
+	packInstallMu sync.Mutex
+	packInstalled = map[string]bool{}
+)
+
+// decisiveLine picks the line of a CodeQL failure worth showing. CodeQL
+// prefaces real errors with progress chatter and extension-pattern warnings,
+// so the first line is rarely the useful one.
+func decisiveLine(stderr string) string {
+	var fallback string
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "WARNING") {
+			continue
+		}
+		if strings.HasPrefix(line, "A fatal error occurred:") || strings.HasPrefix(line, "ERROR:") {
+			return line
+		}
+		if fallback == "" {
+			fallback = line
+		}
+	}
+	return fallback
+}
 
 // MissingQueryPack reports whether a failure was a missing query pack rather
 // than a problem with the query or the database. CodeQL words this two ways
@@ -102,21 +179,38 @@ func MissingQueryPack(stderr string) bool {
 		(strings.Contains(stderr, "QL pack") && strings.Contains(stderr, "cannot be found"))
 }
 
-// installPacksOnce runs `codeql pack install` a single time per process.
-func installPacksOnce(verbose bool) {
-	packInstallOnce.Do(func() {
-		cmd := exec.Command("codeql", "pack", "install")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			fmt.Printf("%s⚠️  codeql pack install failed; pass --pack-install before the run to see why%s\n",
-				report.Yellow, report.Reset)
-			if verbose {
-				fmt.Printf("%s", string(out[:min(len(out), 800)]))
-			}
-			return
-		}
-		fmt.Printf("  ✅ Query packs installed\n")
-	})
+// InstallPack installs one query pack's dependencies, at most once per root
+// per process. It reports whether the pack is now believed usable.
+//
+// The directory matters: `codeql pack install` installs the dependencies of a
+// pack, so it has to run against the directory holding that pack's
+// qlpack.yml. Running it bare from the scan's working directory, as this used
+// to, always failed with "The directory is not a qlpack", which meant the
+// recovery path could never actually recover anything.
+func InstallPack(root string, verbose bool) bool {
+	if root == "" {
+		return false
+	}
+
+	packInstallMu.Lock()
+	already := packInstalled[root]
+	packInstalled[root] = true
+	packInstallMu.Unlock()
+	if already {
+		return true // a sibling query already triggered this one
+	}
+
+	fmt.Printf("   installing query pack %s …\n", root)
+	cmd := exec.Command("codeql", "pack", "install", root)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		fmt.Printf("%s⚠️  codeql pack install %s failed%s\n", report.Yellow, root, report.Reset)
+		text := string(out)
+		fmt.Printf("%s", text[:min(len(text), 600)])
+		return false
+	}
+	fmt.Printf("   ✅ installed %s\n", root)
+	return true
 }
 
 // analysisContext returns the context one analysis attempt runs under.
@@ -137,6 +231,10 @@ type QueryResult struct {
 	Findings     int
 	TimedOut     bool
 	Failed       bool
+
+	// Error is the first decisive line of a failure, so a run can report the
+	// cause on screen instead of only in hydraql_failures.log.
+	Error string
 }
 
 // RunQuery executes one CodeQL query with timeout, progress ticker, and retry.
@@ -211,14 +309,27 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 		}
 
 		reportTimeout := func() QueryResult {
+			// Naming the suite alone is not actionable when it holds a hundred
+			// rules; say how far it got and what it had just finished, so the
+			// offending rule can be excluded.
+			detail := ""
+			if rule, pos, total := cfg.Progress.LastRule(jobKey); total > 0 {
+				detail = fmt.Sprintf(" reached rule %d/%d", pos, total)
+				if rule != "" {
+					detail += fmt.Sprintf(", last completed %s", rule)
+				}
+			}
 			appendLog("hydraql_failures.log", fmt.Sprintf(
-				"TIMEOUT after %ds of analysis (%ds queued): %s on %s\n",
-				int(analysis.Seconds()), int(queued.Seconds()), query, lang))
+				"TIMEOUT after %ds of analysis (%ds queued):%s: %s on %s\n",
+				int(analysis.Seconds()), int(queued.Seconds()), detail, query, lang))
 			if cfg.Fancy {
 				fmt.Printf("\n%s⏱  Timed out after %ds of analysis:%s %s\n",
 					report.Yellow, int(analysis.Seconds()), report.Reset, filepath.Base(query))
 			} else {
 				fmt.Printf("TIMEOUT after %ds of analysis: %s\n", int(analysis.Seconds()), label)
+			}
+			if detail != "" {
+				fmt.Printf("   %s; exclude a slow rule with --exclude-query\n", strings.TrimSpace(detail))
 			}
 			return QueryResult{TimedOut: true}
 		}
@@ -244,9 +355,16 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 				retried = true
 			}
 			if MissingQueryPack(stderr) {
-				fmt.Printf("  ↻ Query pack missing for %s, installing then retry…\n", filepath.Base(query))
-				installPacksOnce(cfg.Verbose)
-				retried = true
+				root := PackRoot(query)
+				if root == "" {
+					fmt.Printf("%s⚠️  %s needs a query pack, but no qlpack.yml was found above it%s\n",
+						report.Yellow, filepath.Base(query), report.Reset)
+				} else {
+					fmt.Printf("  ↻ Query pack missing for %s\n", filepath.Base(query))
+					if InstallPack(root, cfg.Verbose) {
+						retried = true
+					}
+				}
 			}
 			if retried {
 				time.Sleep(250 * time.Millisecond)
@@ -267,7 +385,7 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 				}
 				fmt.Println(tail)
 			}
-			return QueryResult{Failed: true}
+			return QueryResult{Failed: true, Error: decisiveLine(stderr)}
 		}
 
 		if _, err := os.Stat(outFile); os.IsNotExist(err) {
@@ -287,6 +405,12 @@ func RunQuery(ctx context.Context, query string, target ScanTarget, codeqlFormat
 func analyzeOnce(ctx context.Context, query, dbPath, format, outFile string, cfg *RunConfig) (ok bool, stderr string, timedOut bool) {
 	jobKey := outFile
 	args := []string{"database", "analyze", dbPath, "--format", format, "--output", outFile}
+	if cfg.CodeQLThreads > 0 {
+		args = append(args, fmt.Sprintf("--threads=%d", cfg.CodeQLThreads))
+	}
+	if cfg.CodeQLRAM > 0 {
+		args = append(args, fmt.Sprintf("--ram=%d", cfg.CodeQLRAM))
+	}
 	for _, ext := range cfg.Externals {
 		args = append(args, "--external="+ext)
 	}
@@ -313,7 +437,16 @@ func analyzeOnce(ctx context.Context, query, dbPath, format, outFile string, cfg
 	} else {
 		cmd.Stderr = &stderrBuf
 	}
-	err := cmd.Run()
+
+	// Start and Wait rather than Run, so the process is registered for cleanup
+	// while it is alive.
+	if err := cmd.Start(); err != nil {
+		return false, err.Error(), false
+	}
+	id := registerChild(cmd)
+	err := cmd.Wait()
+	unregisterChild(id)
+
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return false, "", true

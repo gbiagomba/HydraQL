@@ -2,6 +2,7 @@ package codeql
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -120,4 +121,83 @@ func TestEstimate(t *testing.T) {
 	if got := estimate(0.5, 10*time.Minute); got != "10m00s" {
 		t.Errorf("estimate(0.5, 10m) = %q, want 10m00s", got)
 	}
+}
+
+// A timeout that names only the suite is not actionable when the suite holds a
+// hundred rules. CodeQL's eval lines carry the finished rule's results file, so
+// the last completion gives a name and a position to act on.
+func TestProgressLastRule(t *testing.T) {
+	p := NewProgress(1, 126, true, true)
+	w := p.Writer("job")
+
+	_, _ = w.Write([]byte("[36/126 eval 2.1s] Evaluation done; writing results to " +
+		"codeql/javascript-queries/experimental/Security/DecompressionBombs.bqrs.\n"))
+
+	rule, pos, total := p.LastRule("job")
+	if rule != "DecompressionBombs" {
+		t.Errorf("rule = %q, want DecompressionBombs", rule)
+	}
+	if pos != 36 || total != 126 {
+		t.Errorf("position = %d/%d, want 36/126", pos, total)
+	}
+}
+
+// Compilation lines carry a .ql path rather than a .bqrs one and must not be
+// mistaken for a completed rule.
+func TestProgressLastRuleIgnoresCompileLines(t *testing.T) {
+	p := NewProgress(1, 25, true, true)
+	w := p.Writer("job")
+	_, _ = w.Write([]byte("[7/25 comp 13.4s] Compiled /q/src/Expressions/BitwiseSignCheck.ql.\n"))
+
+	rule, pos, _ := p.LastRule("job")
+	if rule != "" || pos != 0 {
+		t.Errorf("compile line produced rule=%q pos=%d, want empty", rule, pos)
+	}
+}
+
+func TestProgressLastRuleNilSafe(t *testing.T) {
+	var p *Progress
+	if rule, pos, total := p.LastRule("job"); rule != "" || pos != 0 || total != 0 {
+		t.Error("LastRule on a nil Progress must return zero values")
+	}
+}
+
+// Stop must tolerate being called more than once. main has both a deferred
+// Stop, covering early exits, and an explicit one before the summary prints, so
+// a normal run calls it twice and the second close panicked:
+//
+//	panic: close of closed channel
+//	  internal/codeql/progress.go:225 (*Progress).Stop
+//	  cmd/hydraql/main.go:613         main.main
+//
+// The reports were already written by then, so nothing was lost, but the
+// process exited non-zero and a finished run looked like a crash.
+func TestProgressStopIsIdempotent(t *testing.T) {
+	p := NewProgress(1, 10, true, true)
+	p.Start()
+	p.Stop()
+	p.Stop() // this is the call that panicked
+	p.Stop()
+}
+
+// Several goroutines racing to stop must be safe too, since a signal handler
+// and the main path can both reach it.
+func TestProgressStopConcurrent(t *testing.T) {
+	p := NewProgress(1, 10, true, true)
+	p.Start()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); p.Stop() }()
+	}
+	wg.Wait()
+}
+
+// A tracker that was never started must also be safe to stop.
+func TestProgressStopWithoutStart(t *testing.T) {
+	NewProgress(1, 10, true, true).Stop()
+	NewProgress(1, 10, false, true).Stop() // disabled
+	var nilProgress *Progress
+	nilProgress.Stop()
 }

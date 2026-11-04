@@ -1,5 +1,5 @@
 # ===== HydraQL Makefile =====
-VERSION       ?= 2.11.0
+VERSION       ?= 2.12.0
 
 # ---- Go ----
 GO            ?= go
@@ -7,6 +7,16 @@ GO_CMD        := ./cmd/hydraql
 BIN           ?= ./hydraql
 LDFLAGS       := -ldflags="-s -w -X main.version=$(VERSION)"
 DIST          := dist
+
+# Where `make install` puts the binary. GOBIN if set, otherwise GOPATH/bin,
+# which is where `go install` would have put it and so is already on PATH for
+# anyone who has used it. Override for a system-wide install:
+#   make install INSTALL_DIR=/usr/local/bin
+GOBIN         ?= $(shell $(GO) env GOBIN)
+ifeq ($(strip $(GOBIN)),)
+  GOBIN       := $(shell $(GO) env GOPATH)/bin
+endif
+INSTALL_DIR   ?= $(GOBIN)
 
 # ---- Python (legacy) ----
 PY            ?= python3
@@ -170,7 +180,7 @@ BUILD_FLAGS := \
   --build-threads $(BUILD_THREADS)
 
 .PHONY: help \
-        build build-all go-test go-vet go-fmt go-clean \
+        build build-all install uninstall go-test go-vet go-fmt go-clean \
         scan scan-sarif scan-json scan-high all build-db \
         run run-sarif run-json run-high \
         docker-build docker-run docker-shell clean
@@ -185,6 +195,9 @@ help:
 	@echo " make go-vet                     # run go vet"
 	@echo " make go-fmt                     # report unformatted files"
 	@echo " make go-clean                   # remove $(DIST)/ and $(BIN)"
+	@echo " make install                    # build, then install to $(INSTALL_DIR)"
+	@echo " make install INSTALL_DIR=/usr/local/bin"
+	@echo " make uninstall                  # remove the installed binary"
 	@echo ""
 	@echo "=== Run (Go) ==="
 	@echo " make scan                       # scan existing databases under DB_ROOT"
@@ -236,6 +249,37 @@ build-all: $(DIST)
 
 $(DIST):
 	mkdir -p $(DIST)
+
+# Install the binary built from this working tree, rather than whatever the
+# module proxy currently serves. `go install ...@latest` can resolve to an
+# older release for a few minutes after a tag is pushed, which makes it easy to
+# test a build you did not just make.
+install: build
+	@mkdir -p "$(INSTALL_DIR)" 2>/dev/null || { \
+	  echo "Cannot create $(INSTALL_DIR); try: sudo make install INSTALL_DIR=$(INSTALL_DIR)"; exit 1; }
+	@if [ ! -w "$(INSTALL_DIR)" ]; then \
+	  echo "$(INSTALL_DIR) is not writable; try: sudo make install INSTALL_DIR=$(INSTALL_DIR)"; exit 1; \
+	fi
+	@install -m 0755 "$(BIN)" "$(INSTALL_DIR)/hydraql"
+	@echo "Installed $(INSTALL_DIR)/hydraql ($(VERSION))"
+	@# A different copy earlier on PATH is the usual reason a fresh install
+	@# appears not to have taken effect.
+	@found=$$(command -v hydraql 2>/dev/null); \
+	 if [ -z "$$found" ]; then \
+	   echo "note: $(INSTALL_DIR) is not on your PATH; add it to use 'hydraql' directly"; \
+	 elif [ "$$found" != "$(INSTALL_DIR)/hydraql" ]; then \
+	   echo "warning: 'hydraql' on your PATH resolves to $$found, which shadows the copy just installed"; \
+	   echo "         that one reports: $$($$found --version 2>/dev/null || echo unknown)"; \
+	 else \
+	   echo "hydraql on PATH -> $$found ($$($$found --version 2>/dev/null))"; \
+	 fi
+
+uninstall:
+	@if [ -f "$(INSTALL_DIR)/hydraql" ]; then \
+	  rm -f "$(INSTALL_DIR)/hydraql" && echo "Removed $(INSTALL_DIR)/hydraql"; \
+	else \
+	  echo "Nothing installed at $(INSTALL_DIR)/hydraql"; \
+	fi
 
 go-test:
 	$(GO) test ./...

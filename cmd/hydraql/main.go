@@ -8,10 +8,12 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	pflag "github.com/spf13/pflag"
@@ -23,7 +25,7 @@ import (
 
 // version is overridable at link time via -X main.version (see Makefile LDFLAGS),
 // so it must stay a var: -X cannot patch a const.
-var version = "2.11.0"
+var version = "2.12.0"
 
 // stringSliceFlag supports repeated --flag value or --flag v1,v2,v3
 type stringSliceFlag []string
@@ -46,6 +48,7 @@ func main() {
 	var excludes stringSliceFlag
 	var buildCommands []string
 	var externals []string
+	var excludeQueries []string
 
 	langs := pflag.StringP("langs", "l", "java,javascript,typescript,python",
 		"Comma-separated languages to scan")
@@ -111,6 +114,11 @@ func main() {
 	queryTimeout := pflag.IntP("query-timeout", "T", 600, "Per-query timeout in seconds (0 = no timeout)")
 	noTimeout := pflag.BoolP("no-timeout", "N", false, "Disable per-query timeout entirely")
 
+	pflag.StringArrayVar(&excludeQueries, "exclude-query", nil,
+		"Glob of queries or suites to skip, matched on path and base name (repeat for several)")
+	codeqlThreads := pflag.Int("codeql-threads", 0,
+		"Threads CodeQL itself uses per analysis (0 = derive from cores and concurrent databases)")
+	codeqlRAM := pflag.Int("codeql-ram", 0, "Memory budget in MB for CodeQL's evaluator (0 = CodeQL decides)")
 	pflag.StringArrayVar(&externals, "external", nil,
 		"External predicate data as predicate=file.csv, for queries that declare one (repeat for several)")
 
@@ -132,6 +140,12 @@ func main() {
 	} else {
 		fmt.Println("HydraQL starting…")
 	}
+
+	// SIGKILL cannot be trapped, but everything else can: without this, killing
+	// HydraQL left the codeql shell wrapper and its JVM reparented to init and
+	// running indefinitely. One such orphan was found still consuming a core
+	// 12.5 hours after its run had been killed.
+	installSignalHandler()
 
 	// ---- Normalize query dirs and languages ----
 	dirs := normalizeQueryDirs([]string(queryDirs))
@@ -178,9 +192,9 @@ func main() {
 	_ = os.WriteFile("hydraql_failures.log", nil, 0644)
 
 	// ---- Pack install ----
-	if *packInstall {
-		installPacks(*fancy, *verbose)
-	}
+	// Deferred until the queries are known: a pack can only be installed from
+	// the directory holding its qlpack.yml, which is derived per query.
+	packInstallRequested := *packInstall
 
 	// ---- Build phase ----
 	buildCfg := &codeql.BuildConfig{
@@ -298,6 +312,34 @@ func main() {
 		os.Exit(1)
 	}
 
+	if len(excludeQueries) > 0 {
+		var dropped int
+		pairs, dropped = codeql.ExcludeQueries(pairs, excludeQueries)
+		if dropped > 0 {
+			fmt.Printf("%s[*]%s --exclude-query skipped %d quer%s\n",
+				report.Magenta, report.Reset, dropped, plural(dropped))
+		} else {
+			fmt.Printf("%s⚠️  --exclude-query matched nothing%s\n", report.Yellow, report.Reset)
+		}
+		if len(pairs) == 0 {
+			fmt.Fprintln(os.Stderr, "Every query was excluded; exiting.")
+			os.Exit(1)
+		}
+	}
+
+	if packInstallRequested {
+		roots, unresolved := codeql.PackRoots(pairs)
+		fmt.Printf("%s[*]%s Installing dependencies for %d query pack(s)\n",
+			report.Magenta, report.Reset, len(roots))
+		for _, root := range roots {
+			codeql.InstallPack(root, *verbose)
+		}
+		for _, q := range unresolved {
+			fmt.Printf("%s⚠️  No qlpack.yml found above %s; cannot install its pack%s\n",
+				report.Yellow, q, report.Reset)
+		}
+	}
+
 	graphQueries := codeql.CountGraphQueries(pairs)
 	alertQueries := len(pairs) - graphQueries
 
@@ -325,11 +367,16 @@ func main() {
 	}
 
 	// ---- Parallel execution ----
-	tmpDir := "tmp_hydraql_output"
+	// One directory per run. A fixed path let a leftover process from a killed
+	// run write the same per-query file as the live one, so whichever finished
+	// last silently won.
+	tmpRoot := "tmp_hydraql_output"
+	tmpDir := filepath.Join(tmpRoot, fmt.Sprintf("run-%d-%s", os.Getpid(), time.Now().Format("20060102150405")))
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to create tmp dir: %v\n", err)
 		os.Exit(1)
 	}
+	reportStaleRuns(tmpRoot, tmpDir)
 
 	runCfg := &codeql.RunConfig{
 		Verbose:          *verbose,
@@ -343,6 +390,7 @@ func main() {
 		SeverityFilter:   *severityFilter,
 		StrictSeverity:   *strictSeverity,
 		Externals:        externalArgs,
+		CodeQLRAM:        *codeqlRAM,
 	}
 
 	// Count the rules each query path expands to, so progress is reported
@@ -422,6 +470,20 @@ func main() {
 	if workers < 1 {
 		workers = 1
 	}
+	// CodeQL defaults to one evaluation thread, so without this each analysis
+	// uses a single core however many the machine has. Spread the cores across
+	// the databases that will run at once.
+	runCfg.CodeQLThreads = *codeqlThreads
+	if runCfg.CodeQLThreads == 0 && workers > 0 {
+		if derived := runtime.NumCPU() / workers; derived > 1 {
+			runCfg.CodeQLThreads = derived
+		}
+	}
+	if runCfg.CodeQLThreads > 1 && (*verbose || *fancy) {
+		fmt.Printf("%s[*]%s CodeQL will use %d thread(s) per analysis (%d cores, %d concurrent database(s))\n",
+			report.Magenta, report.Reset, runCfg.CodeQLThreads, runtime.NumCPU(), workers)
+	}
+
 	progress.Start()
 
 	dbSem := make(chan struct{}, workers)
@@ -450,6 +512,8 @@ func main() {
 	var perQueryCounts []int
 	perProject := map[string]int{}
 	timedOutCount := 0
+	failedCount := 0
+	firstFailure := ""
 	primaryTarget, hasPrimary := outputPlan.Primary()
 	primaryPass := primaryTarget.CodeQLFormat
 	for r := range results {
@@ -463,6 +527,12 @@ func main() {
 		}
 		if r.TimedOut {
 			timedOutCount++
+		}
+		if r.Failed {
+			failedCount++
+			if firstFailure == "" {
+				firstFailure = r.Error
+			}
 		}
 		if r.Project != "" {
 			perProject[r.Project] += r.Findings
@@ -536,11 +606,24 @@ func main() {
 	report.PrintSummary(report.Summary{
 		QueriesRun: queriesPerPass[primaryPass],
 		Findings:   totals[primaryName],
+		Failed:     failedCount,
 		TimedOut:   timedOutCount,
 		Databases:  len(targets),
 		PerQuery:   perQueryCounts,
 		PerProject: perProject,
 	}, *fancy)
+
+	// Empty reports from a run where nothing succeeded are not a clean scan.
+	// This used to print only "No results" and exit zero.
+	if failedCount > 0 && failedCount == queriesPerPass[primaryPass] && totals[primaryName] == 0 {
+		fmt.Printf("\n%s✖ Every query failed; the reports are empty.%s\n", report.Red, report.Reset)
+		if firstFailure != "" {
+			fmt.Printf("   First cause: %s\n", firstFailure)
+		}
+		fmt.Printf("   Full output in hydraql_failures.log\n")
+		cleanTmp(tmpDir)
+		os.Exit(1)
+	}
 
 	for _, dir := range rawDirs {
 		fmt.Printf("Raw CodeQL output in %s\n", dir)
@@ -562,6 +645,55 @@ func main() {
 	cleanTmp(tmpDir)
 }
 
+// installSignalHandler stops every running CodeQL process group before exiting.
+// A second signal exits at once, so a slow cleanup cannot trap the user.
+func installSignalHandler() {
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigs
+		fmt.Fprintf(os.Stderr, "\n%s%v received%s\n", report.Yellow, sig, report.Reset)
+		go func() {
+			<-sigs
+			fmt.Fprintln(os.Stderr, "Second signal; exiting immediately.")
+			os.Exit(130)
+		}()
+		if n := codeql.KillAllChildren(); n > 0 {
+			fmt.Fprintf(os.Stderr, "  ↳ stopped %d codeql process group(s)\n", n)
+		}
+		os.Exit(130)
+	}()
+}
+
+// reportStaleRuns notes leftover per-run directories whose process is gone,
+// which is the visible trace of a killed run.
+func reportStaleRuns(root, current string) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	stale := 0
+	for _, e := range entries {
+		full := filepath.Join(root, e.Name())
+		if !e.IsDir() || full == current || !strings.HasPrefix(e.Name(), "run-") {
+			continue
+		}
+		stale++
+	}
+	if stale > 0 {
+		fmt.Printf("%s⚠️  %d leftover run director%s under %s/ from earlier runs; "+
+			"check for stray codeql processes with: pgrep -fl 'codeql database analyze'%s\n",
+			report.Yellow, stale, plural(stale), root, report.Reset)
+	}
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return "y"
+	}
+	return "ies"
+}
+
 func normalizeQueryDirs(raw []string) []string {
 	if len(raw) == 0 {
 		home, _ := os.UserHomeDir()
@@ -576,24 +708,6 @@ func normalizeQueryDirs(raw []string) []string {
 		}
 	}
 	return out
-}
-
-func installPacks(fancy, verbose bool) {
-	if fancy {
-		fmt.Printf("%s[*]%s Installing CodeQL query packs...\n", report.Magenta, report.Reset)
-	}
-	cmd := exec.Command("codeql", "pack", "install")
-	if verbose {
-		fmt.Printf("   cmd: %s\n", strings.Join(cmd.Args, " "))
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		fmt.Printf("%s⚠️  Failed to install query packs%s\n", report.Yellow, report.Reset)
-		if verbose {
-			n := min(len(out), 800)
-			fmt.Printf("%s", string(out[:n]))
-		}
-	}
 }
 
 func cleanTmp(dir string) {

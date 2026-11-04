@@ -117,6 +117,19 @@ func (o CreateOptions) Validate() error {
 	return nil
 }
 
+// resourceArgs renders CodeQL's own evaluation limits. Extraction is as
+// parallelizable as analysis, and CodeQL defaults to one thread.
+func (c *BuildConfig) resourceArgs() []string {
+	var out []string
+	if c.CodeQLThreads > 0 {
+		out = append(out, fmt.Sprintf("--threads=%d", c.CodeQLThreads))
+	}
+	if c.CodeQLRAM > 0 {
+		out = append(out, fmt.Sprintf("--ram=%d", c.CodeQLRAM))
+	}
+	return out
+}
+
 // args renders the options for a set of languages that share one command list.
 // Specifying a command already implies manual build mode, so no mode is added
 // for it.
@@ -193,7 +206,12 @@ type BuildConfig struct {
 	// for it was found.
 	AllLangs     bool
 	BuildTimeout int // seconds; 0 = no timeout
-	BuildThreads int
+
+	// CodeQL's own evaluation limits, passed as -j and -M. Extraction is as
+	// parallelizable as analysis, and CodeQL defaults to a single thread.
+	CodeQLThreads int
+	CodeQLRAM     int
+	BuildThreads  int
 
 	UnlockCache      bool
 	CheckLockProcess bool
@@ -783,6 +801,7 @@ func clusterJob(p Project, g buildGroup, cfg *BuildConfig) createJob {
 		"--source-root=" + p.SourceRoot,
 	}
 	args = append(args, cfg.CreateOptions.args(g.langs)...)
+	args = append(args, cfg.resourceArgs()...)
 	if cfg.Rebuild {
 		args = append(args, "--overwrite")
 	}
@@ -795,6 +814,7 @@ func singleJob(p Project, g buildGroup, lang string, cfg *BuildConfig) createJob
 		"--source-root=" + p.SourceRoot,
 	}
 	args = append(args, cfg.CreateOptions.args([]string{lang})...)
+	args = append(args, cfg.resourceArgs()...)
 	if cfg.Rebuild {
 		args = append(args, "--overwrite")
 	}
@@ -835,7 +855,14 @@ func runCreate(ctx context.Context, p Project, j createJob, cfg *BuildConfig) bo
 	} else {
 		cmd.Stderr = &errBuf
 	}
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		stopProgress()
+		fmt.Printf("%s✖ Cannot start codeql for %s: %v%s\n", report.Red, label, err, report.Reset)
+		return false
+	}
+	childID := registerChild(cmd)
+	err := cmd.Wait()
+	unregisterChild(childID)
 	stopProgress()
 
 	if err != nil {

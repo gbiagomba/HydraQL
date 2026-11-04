@@ -91,3 +91,136 @@ func TestGatherQueriesAcceptsSingleFile(t *testing.T) {
 		t.Errorf("a non-query file gathered %+v, want nothing", got)
 	}
 }
+
+// CodeQL has no per-query timeout, so a pathological rule cannot be abandoned
+// while its suite-mates continue: the whole invocation dies and every rule's
+// results go with it. Excluding the offender is the only lever, so the globs
+// have to match the way someone would actually write them.
+func TestExcludeQueries(t *testing.T) {
+	pairs := []QueryPair{
+		{Query: "/q/javascript/ql/src/codeql-suites/javascript-security-experimental.qls", Lang: "javascript"},
+		{Query: "/q/javascript/ql/src/codeql-suites/javascript-security-extended.qls", Lang: "javascript"},
+		{Query: "/q/javascript/ql/src/experimental/Security/DecompressionBombs.ql", Lang: "javascript"},
+		{Query: "/q/python/ql/src/Variables/UnusedImport.ql", Lang: "python"},
+	}
+
+	cases := []struct {
+		name    string
+		globs   []string
+		wantOut int
+	}{
+		{"exact base name", []string{"DecompressionBombs.ql"}, 1},
+		{"suite glob", []string{"*-experimental.qls"}, 1},
+		{"path substring", []string{"/experimental/"}, 1},
+		{"several globs", []string{"*-experimental.qls", "DecompressionBombs.ql"}, 2},
+		{"case insensitive", []string{"decompressionbombs.ql"}, 1},
+		{"matches nothing", []string{"*.java"}, 0},
+		{"no globs keeps everything", nil, 0},
+	}
+
+	for _, tc := range cases {
+		kept, dropped := ExcludeQueries(pairs, tc.globs)
+		if dropped != tc.wantOut {
+			t.Errorf("%s: dropped %d, want %d", tc.name, dropped, tc.wantOut)
+		}
+		if len(kept) != len(pairs)-tc.wantOut {
+			t.Errorf("%s: kept %d, want %d", tc.name, len(kept), len(pairs)-tc.wantOut)
+		}
+	}
+
+	// A glob must not take the extended suite along with the experimental one.
+	kept, _ := ExcludeQueries(pairs, []string{"*-experimental.qls"})
+	for _, p := range kept {
+		if filepath.Base(p.Query) == "javascript-security-experimental.qls" {
+			t.Error("the experimental suite should have been dropped")
+		}
+	}
+	found := false
+	for _, p := range kept {
+		if filepath.Base(p.Query) == "javascript-security-extended.qls" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("*-experimental.qls must not drop javascript-security-extended.qls")
+	}
+}
+
+// `codeql pack install` installs the dependencies of a pack, so it needs the
+// directory holding that pack's qlpack.yml. Run anywhere else it reports "The
+// directory is not a qlpack", which is why the bare call from the scan's
+// working directory could never repair anything.
+func TestPackRoot(t *testing.T) {
+	root := t.TempDir()
+
+	// The two real layouts: the CodeQL repo and the community packs.
+	upstream := filepath.Join(root, "codeql", "javascript", "ql", "src")
+	community := filepath.Join(root, "CodeQL-Community-Packs", "javascript", "src")
+	for _, pack := range []string{upstream, community} {
+		if err := os.MkdirAll(filepath.Join(pack, "suites"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pack, "qlpack.yml"), []byte("name: x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upstreamSuite := filepath.Join(upstream, "suites", "javascript-audit.qls")
+	communitySuite := filepath.Join(community, "suites", "javascript-audit.qls")
+	for _, f := range []string{upstreamSuite, communitySuite} {
+		if err := os.WriteFile(f, []byte("- queries: .\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := PackRoot(upstreamSuite); got != upstream {
+		t.Errorf("PackRoot(upstream suite) = %q, want %q", got, upstream)
+	}
+	if got := PackRoot(communitySuite); got != community {
+		t.Errorf("PackRoot(community suite) = %q, want %q", got, community)
+	}
+	// A directory resolves to itself when it is the pack.
+	if got := PackRoot(upstream); got != upstream {
+		t.Errorf("PackRoot(pack dir) = %q, want %q", got, upstream)
+	}
+
+	// A query with no qlpack.yml anywhere above it must say so rather than
+	// hand back a directory that would fail the install.
+	orphan := filepath.Join(root, "loose", "q.ql")
+	if err := os.MkdirAll(filepath.Dir(orphan), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphan, []byte("select 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := PackRoot(orphan); got != "" {
+		t.Errorf("PackRoot(orphan) = %q, want empty", got)
+	}
+}
+
+func TestPackRootsDeduplicates(t *testing.T) {
+	root := t.TempDir()
+	pack := filepath.Join(root, "ql", "src")
+	if err := os.MkdirAll(filepath.Join(pack, "suites"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pack, "qlpack.yml"), []byte("name: x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var pairs []QueryPair
+	for _, n := range []string{"a.qls", "b.qls", "c.qls"} {
+		f := filepath.Join(pack, "suites", n)
+		if err := os.WriteFile(f, []byte("- queries: .\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pairs = append(pairs, QueryPair{Query: f, Lang: "javascript"})
+	}
+	pairs = append(pairs, QueryPair{Query: filepath.Join(root, "loose.ql"), Lang: "javascript"})
+
+	roots, unresolved := PackRoots(pairs)
+	if len(roots) != 1 || roots[0] != pack {
+		t.Errorf("roots = %v, want one entry %q", roots, pack)
+	}
+	if len(unresolved) != 1 {
+		t.Errorf("unresolved = %v, want the one loose query", unresolved)
+	}
+}

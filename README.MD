@@ -103,11 +103,38 @@ git clone https://github.com/gbiagomba/hydraql.git
 cd hydraql
 
 make build          # native binary → ./hydraql
+make install        # build, then install to $GOBIN (or $GOPATH/bin)
 make build-all      # all 6 platform binaries → dist/
 make go-test        # run tests
 make go-vet         # run go vet
 make go-fmt         # fail if anything is unformatted
 ```
+
+`make install` installs the binary built from the working tree, which is the
+reliable way to get the version you just built:
+
+```bash
+$ make install
+Installed /Users/you/go/bin/hydraql (2.12.0)
+hydraql on PATH -> /Users/you/go/bin/hydraql (HydraQL 2.12.0 (Go edition))
+```
+
+It defaults to `$GOBIN`, falling back to `$GOPATH/bin`, so it lands where
+`go install` would have put it and is already on `PATH` for most people. It also
+checks what `hydraql` actually resolves to afterwards and warns if another copy
+shadows it, which is the usual reason a fresh install looks like it did nothing.
+
+Override the destination, and remove it again, with:
+
+```bash
+sudo make install INSTALL_DIR=/usr/local/bin
+make uninstall
+```
+
+Prefer this over `go install ...@latest` straight after tagging a release: the
+module proxy can serve the previous version for a few minutes, so `@latest` will
+quietly give you an older binary. Pin the version (`...@v2.12.0`) if you do want
+the published build.
 
 ### Makefile Run Targets
 
@@ -409,7 +436,7 @@ All flags support both a short form (`-X`) and the traditional long form (`--fla
 |       | `--no-progress`         | `false`   | Disable the rule-level progress line                   |
 | `-v`  | `--verbose`             | `false`   | Verbose command logging and error details              |
 | `-n`  | `--dry-run`             | `false`   | Print every build and analyze command without running any of them |
-| `-P`  | `--pack-install`        | `false`   | Run `codeql pack install` before scanning              |
+| `-P`  | `--pack-install`        | `false`   | Install each query's pack dependencies before scanning |
 | `-m`  | `--allow-missing-db`    | `false`   | Continue if some DBs are missing or unfinalized        |
 | `-x`  | `--suite-only`          | `false`   | Run only `.qls` suites; skip individual `.ql` files    |
 | `-u`  | `--unlock-cache`        | `false`   | Delete stale IMB cache `.lock` files                   |
@@ -432,6 +459,9 @@ All flags support both a short form (`-X`) and the traditional long form (`--fla
 |       | `--no-follow-nested-symlinks` | `false` | Only warn about symlinked dirs inside a source root, do not analyze them |
 |       | `--all-langs`           | `false`   | Request every `--langs` language per project, even with no source for it |
 |       | `--external`            | _(none)_  | External predicate data as `predicate=file.csv` (repeat for several) |
+|       | `--exclude-query`       | _(none)_  | Glob of queries or suites to skip, matched on path and base name (repeat) |
+|       | `--codeql-threads`      | _(derived)_ | Threads CodeQL uses per analysis (`0` = cores / concurrent databases) |
+|       | `--codeql-ram`          | _(none)_  | Memory budget in MB for CodeQL's evaluator (`0` = CodeQL decides) |
 | `-B`  | `--build-threads`       | `1`       | Concurrent database builds                             |
 | `-T`  | `--query-timeout`       | `600`     | Per-query **analysis** timeout in seconds (`0` = none); excludes time spent queued |
 | `-N`  | `--no-timeout`          | `false`   | Disable per-query timeout entirely                     |
@@ -462,6 +492,111 @@ TIMEOUT after 1800s of analysis (4210s queued): .../javascript-lgtm-full.qls
 Sizing it still needs judgement. A 200-rule suite against ten million lines can
 run for hours, so `--no-timeout` is often the right answer for a first sweep,
 with a measured value applied afterwards.
+
+A timeout names the rule it reached, because naming only the suite is not
+actionable when the suite holds a hundred rules:
+
+```
+TIMEOUT after 1800s of analysis: javascript-security-experimental.qls
+   reached rule 37/126, last completed DecompressionBombs; exclude a slow rule with --exclude-query
+```
+
+#### Give CodeQL the cores
+
+CodeQL defaults to **one** evaluation thread, so without `--codeql-threads` a
+single analysis uses a single core however many the machine has. HydraQL's own
+`--threads` governs how many databases run at once, which is a different axis.
+Threads now default to cores divided by concurrent databases, and the run says
+what it derived.
+
+Measured on a 16,369-line database with the 203-rule
+`javascript-security-and-quality` suite, 8 threads with a cold compile cache
+against 1 thread with a warm one, so the comparison favours the single-threaded
+case:
+
+| Threads | Compile cache | Elapsed | Findings |
+|---------|---------------|--------:|---------:|
+| 8 | cold | 48s | 14 |
+| 1 | warm | 92s | 14 |
+
+#### Missing query packs
+
+A query pack whose dependencies are not in the CodeQL pack cache fails every
+query that references it:
+
+```
+A fatal error occurred: The QL pack 'codeql/javascript-queries' which is
+referenced from .../javascript-audit.qls cannot be found.
+```
+
+This happens routinely after updating a query checkout, because the new
+`qlpack.yml` names versions the cache does not hold. HydraQL detects it, finds
+the pack by walking up from the query to its nearest `qlpack.yml`, installs that
+pack, and retries:
+
+```
+↻ Query pack missing for javascript-audit.qls
+   installing /Users/you/Git/codeql/javascript/ql/src …
+   ✅ installed /Users/you/Git/codeql/javascript/ql/src
+```
+
+`--pack-install` does the same up front for every gathered query. Both run
+`codeql pack install <pack-root>`, because the command installs the
+dependencies of a pack and reports `The directory is not a qlpack` anywhere
+else. You can do it by hand too:
+
+```bash
+codeql pack install ~/Git/codeql/javascript/ql/src
+codeql pack install ~/Git/CodeQL-Community-Packs/javascript/src
+```
+
+#### When everything fails
+
+Empty reports are not a clean scan, so a run with no successes says so and exits
+non-zero rather than printing `Total findings: 0` and stopping there:
+
+```
+Failed queries:          12 (see hydraql_failures.log)
+✖ Every query failed; the reports are empty.
+   First cause: A fatal error occurred: The QL pack 'codeql/javascript-queries' ... cannot be found
+```
+
+A partially successful run still exits zero.
+
+#### One slow rule blocks its whole suite
+
+CodeQL has no per-query timeout; its only resource options are `--threads`,
+`--ram` and `--max-disk-cache`. A pathological rule therefore cannot be
+abandoned while its suite-mates continue, and a `--query-timeout` kills the
+whole invocation, discarding every rule's results. Excluding the offender is the
+only lever:
+
+```bash
+--exclude-query '*-experimental.qls'      # the usual home of expensive queries
+--exclude-query 'DecompressionBombs.ql'   # or one specific rule
+```
+
+Experimental suites are unvetted by design and are where this class of query
+lives, so they are worth excluding from a long sweep unless you specifically
+want them.
+
+#### Interrupting a run
+
+SIGINT and SIGTERM stop every CodeQL process group before exiting:
+
+```
+interrupt received
+  ↳ stopped 2 codeql process group(s)
+```
+
+This matters because the `codeql` launcher forks a JVM: before this, killing
+HydraQL left that JVM reparented to init and running indefinitely, and one such
+orphan was found still consuming a core 12.5 hours later. `kill -9` cannot be
+trapped and still orphans, so prefer Ctrl-C. Each run also works in its own
+`tmp_hydraql_output/run-<pid>-<timestamp>/` directory, so a leftover process
+from an earlier attempt cannot overwrite a live run's output. Leftover `run-*`
+directories are reported on startup; check for stray processes with
+`pgrep -fl 'codeql database analyze'`.
 
 ### Progress
 

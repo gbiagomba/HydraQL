@@ -2,6 +2,62 @@
 
 All notable changes to **HydraQL** will be documented in this file.
 
+## [2.12.0] - 2026-11-04
+
+Investigating a scan that appeared to hang on one rule for 11 hours. It was not
+hung: `DecompressionBombs.ql`, from the 126-rule
+`javascript-security-experimental.qls`, was pinned at 100% CPU in state R
+against a 10,052,360-line database. It recurred on restart because it is
+deterministic work on a deterministic database. Three defects found alongside it
+were making it far worse, and two of them corrupt results.
+
+### Fixed
+- **Killing HydraQL orphaned its CodeQL processes.** v2.11.0 made a *cancelled query* kill its process group, but nothing covered HydraQL itself being signalled: SIGINT and SIGTERM ended the parent and left the `codeql` shell wrapper and its JVM reparented to init. One such orphan was found still consuming a full core **12.5 hours** after the run that spawned it had been killed, and every kill-and-retry cycle added another.
+
+  Running commands are now registered, and a SIGINT or SIGTERM handler stops every process group before exiting. A second signal exits immediately so a slow cleanup cannot trap the user. Verified on a real scan: both signals report `↳ stopped 1 codeql process group(s)` and leave nothing behind. `kill -9` cannot be trapped and still orphans.
+- **Two runs wrote the same temp files.** `tmpDir` was the fixed path `tmp_hydraql_output`, and per-query filenames derive only from query, project and language. A leftover process from a killed run therefore wrote the identical file as the live run, so whichever finished last silently won, and the merge step could read a file mid-write. Both the orphan above and the live run were observed targeting `tmp_hydraql_output/javascript-security-experimental_cqlDB_rca_javascript.sarif`.
+
+  Each run now works in `tmp_hydraql_output/run-<pid>-<timestamp>/`, and leftover `run-*` directories are reported on startup as the visible trace of a killed run.
+
+### Fixed
+- **Every run ended in a panic.** `Progress.Stop` closed its channel unguarded while `main` called it twice, once through a defer covering early exits and once explicitly before the summary prints:
+  ```
+  panic: close of closed channel
+    internal/codeql/progress.go:225 (*Progress).Stop
+    cmd/hydraql/main.go:613         main.main
+  ```
+  The reports are written before the panic, so nothing was lost, but the process exited non-zero and a completed run looked like a crash. `Stop` is now guarded by a `sync.Once`, so any number of calls from any goroutine is safe.
+- **`codeql pack install` never worked, in either place it was used.** Both the `--pack-install` flag and the missing-pack recovery added earlier in this release ran the command bare, from the scan's working directory:
+  ```
+  $ cd ~/Projects/.../tools/codeql && codeql pack install
+  ERROR: The directory is not a qlpack.
+  ```
+  `codeql pack install [OPTIONS] -- [<dir>]` installs the dependencies of *a pack*, so it needs the directory holding that pack's `qlpack.yml`. Observed on a real run where all 12 queries failed on `The QL pack 'codeql/javascript-queries' ... cannot be found`: the recovery fired ten times and reported `codeql pack install failed` every time.
+
+  A new `PackRoot` walks up from a query or suite to its nearest `qlpack.yml`, and installs run per distinct pack root, at most once each. A query with no `qlpack.yml` above it is reported rather than silently skipped. The `--pack-install` flag now resolves and installs the pack of every gathered query, which is what it always claimed to do; the defect was inherited from the original Python port.
+- **A run where every query failed printed like a clean scan.** `QueryResult.Failed` was set per query and never read, and `report.Summary` had no field for it, so 12 of 12 failures produced `Total findings: 0`, a "No results" notice, three near-empty files, and exit status 0. The summary now carries a failure count, and a run with no successes names the first cause and exits non-zero:
+  ```
+  Total queries run:       12
+  Failed queries:          12 (see hydraql_failures.log)
+  Total findings:          0
+  ✖ Every query failed; the reports are empty.
+     First cause: A fatal error occurred: The QL pack 'codeql/javascript-queries' ... cannot be found
+  ```
+  A partially successful run still exits zero, so existing use is unaffected.
+
+### Added
+- **`--codeql-threads` and `--codeql-ram`**, passed to CodeQL as `-j` and `-M` on both `database analyze` and `database create`. Nothing previously passed them, so CodeQL used its default of a single evaluation thread: on a 16-core machine running two databases, 2 cores were busy and 14 idle.
+
+  Threads default to cores divided by concurrent databases. Measured on a 16,369-line database with the 203-rule `javascript-security-and-quality` suite, running 8 threads with a cold compile cache against 1 thread with a warm one, so the comparison favours the single-threaded case: **48s versus 92s**, with identical findings. The real gain is larger than the 1.9x that measurement shows.
+- **`--exclude-query`**, a repeatable glob matched against each query's path and base name. CodeQL has no per-query timeout (its only resource options are `--threads`, `--ram` and `--max-disk-cache`), so one pathological rule cannot be abandoned while its suite-mates continue: the whole invocation is killed and every rule's results are lost. Excluding the offender is the only lever available.
+  ```bash
+  --exclude-query '*-experimental.qls'
+  --exclude-query 'DecompressionBombs.ql'
+  ```
+  A glob that matches nothing says so, rather than silently changing nothing.
+- **`make install` and `make uninstall`.** Installs the binary built from the working tree into `$GOBIN` (falling back to `$GOPATH/bin`), so it lands where `go install` would have put it and is already on `PATH`. `INSTALL_DIR=` overrides the destination, an unwritable destination prints the `sudo` form rather than a raw error, and the target checks what `hydraql` resolves to afterwards and warns when another copy shadows the one just installed. This avoids `go install ...@latest` quietly serving the previous release for a few minutes after a tag is pushed, which happened twice during this session's releases.
+- **Timeouts name a rule and a position, not just the suite.** Diagnosing the run above required reading the process table and CodeQL's own logs, because the message named only the suite. The progress parser already reads CodeQL's stderr, so the last completed rule is now recorded and reported: `reached rule 37/126, last completed DecompressionBombs`, with a pointer to `--exclude-query`.
+
 ## [2.11.0] - 2026-11-02
 ### Fixed
 - **`--query-timeout` was consumed by queueing, which silently dropped every finding for a language.** A run over a 10,052,360-line JavaScript database and a Python one returned 28,452 findings, all Python and not one JavaScript or TypeScript, with no error at the top level. `hydraql_failures.log` held 12 TIMEOUT entries, exactly the 12 JavaScript suites, reporting 5451s and 18469s elapsed against the `--query-timeout 1800` that was set.

@@ -2,6 +2,7 @@ package codeql
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -138,5 +139,34 @@ func TestAnalysisContextDeadline(t *testing.T) {
 	defer cancel2()
 	if _, ok := actx2.Deadline(); ok {
 		t.Error("--no-timeout must not set a deadline")
+	}
+}
+
+// CodeQL buries the real error under progress chatter and extension-pattern
+// warnings, so the first line of stderr is rarely the useful one. Taken
+// verbatim from the failures log of a run where all 12 queries died.
+func TestDecisiveLine(t *testing.T) {
+	stderr := `Running queries.
+Running the default query suite of githubsecuritylab/codeql-javascript-queries. In order to run all queries in the query suite, use a clause like this:
+WARNING: Pattern 'ext/*.model.yml' did not match any extension files. (/q/qlpack.yml:1,1-1)
+A fatal error occurred: The QL pack 'codeql/javascript-queries' which is referenced from /q/javascript-audit.qls cannot be found.`
+
+	got := decisiveLine(stderr)
+	if !strings.Contains(got, "cannot be found") {
+		t.Errorf("decisiveLine = %q, want the fatal error", got)
+	}
+	if strings.HasPrefix(got, "WARNING") || strings.HasPrefix(got, "Running") {
+		t.Errorf("decisiveLine = %q, should skip chatter and warnings", got)
+	}
+
+	if got := decisiveLine("ERROR: Pack 'codeql/python-all@7.1.2' was not found in the pack download cache."); !strings.HasPrefix(got, "ERROR:") {
+		t.Errorf("decisiveLine on an ERROR line = %q", got)
+	}
+	if got := decisiveLine(""); got != "" {
+		t.Errorf("decisiveLine(empty) = %q, want empty", got)
+	}
+	// With nothing but chatter, something is still better than nothing.
+	if got := decisiveLine("Running queries.\nWARNING: x\n"); got != "Running queries." {
+		t.Errorf("decisiveLine fallback = %q", got)
 	}
 }

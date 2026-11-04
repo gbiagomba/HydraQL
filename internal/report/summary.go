@@ -11,6 +11,7 @@ import (
 type Summary struct {
 	QueriesRun int
 	Findings   int
+	Failed     int
 	TimedOut   int
 	Databases  int
 	PerQuery   []int
@@ -29,6 +30,16 @@ func PrintSummary(s Summary, fancy bool) {
 	fmt.Println("\n🔎 Summary:\n───────────────────────────────")
 	fmt.Printf("Databases scanned:       %d\n", s.Databases)
 	fmt.Printf("Total queries run:       %d\n", s.QueriesRun)
+	// A run where every query failed used to print exactly like a clean scan:
+	// the failure count was tracked per query and never surfaced anywhere.
+	if s.Failed > 0 {
+		if fancy {
+			fmt.Printf("%sFailed queries:          %d (see hydraql_failures.log)%s\n",
+				Red, s.Failed, Reset)
+		} else {
+			fmt.Printf("Failed queries:          %d (see hydraql_failures.log)\n", s.Failed)
+		}
+	}
 	fmt.Printf("Total findings:          %d\n", s.Findings)
 	if s.TimedOut > 0 {
 		hint := " (use --no-timeout or increase --query-timeout)"

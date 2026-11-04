@@ -50,6 +50,50 @@ func inferQueryMetadata(queryPath string) (lang, kind string) {
 	return lang, kind
 }
 
+// PackRoot finds the query pack a query or suite belongs to, by walking up to
+// the nearest directory holding a qlpack.yml. That mirrors how CodeQL resolves
+// packs, and it is the directory `codeql pack install` needs: the command
+// installs the dependencies of *a pack*, so run anywhere else it reports
+// "The directory is not a qlpack".
+//
+// Returns "" when no ancestor qualifies, which a caller should report rather
+// than guess at.
+func PackRoot(queryPath string) string {
+	dir := queryPath
+	if info, err := os.Stat(dir); err == nil && !info.IsDir() {
+		dir = filepath.Dir(dir)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "qlpack.yml")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "" // reached the filesystem root
+		}
+		dir = parent
+	}
+}
+
+// PackRoots resolves the distinct pack roots for a set of queries, preserving
+// the order they were first seen, and reports any query whose pack could not be
+// located.
+func PackRoots(pairs []QueryPair) (roots []string, unresolved []string) {
+	seen := map[string]bool{}
+	for _, pair := range pairs {
+		root := PackRoot(pair.Query)
+		if root == "" {
+			unresolved = append(unresolved, pair.Query)
+			continue
+		}
+		if !seen[root] {
+			seen[root] = true
+			roots = append(roots, root)
+		}
+	}
+	return roots, unresolved
+}
+
 // CountRules asks CodeQL how many individual rules each query path expands to,
 // so a run can report progress against rules rather than whole suites. A suite
 // can hold a hundred queries, which makes suite-level progress nearly useless
@@ -105,6 +149,47 @@ func CountGraphQueries(pairs []QueryPair) int {
 		}
 	}
 	return n
+}
+
+// ExcludeQueries drops gathered queries whose path or base name matches any of
+// the globs, and reports how many went.
+//
+// CodeQL has no per-query timeout, so one pathological rule inside a suite
+// cannot be abandoned while its siblings continue: the whole invocation is
+// killed and every rule's results are lost with it. Excluding the offender is
+// the only lever, which is why this exists.
+func ExcludeQueries(pairs []QueryPair, globs []string) (kept []QueryPair, dropped int) {
+	if len(globs) == 0 {
+		return pairs, 0
+	}
+	for _, pair := range pairs {
+		if excluded(filepath.Base(pair.Query), globs) || matchesAnyPath(pair.Query, globs) {
+			dropped++
+			continue
+		}
+		kept = append(kept, pair)
+	}
+	return kept, dropped
+}
+
+// matchesAnyPath tests the globs against the full path as well as the base
+// name, so both 'DecompressionBombs.ql' and '*/experimental/*' work.
+func matchesAnyPath(path string, globs []string) bool {
+	lower := strings.ToLower(filepath.ToSlash(path))
+	for _, g := range globs {
+		g = strings.ToLower(strings.TrimSpace(g))
+		if g == "" {
+			continue
+		}
+		if ok, err := filepath.Match(g, lower); err == nil && ok {
+			return true
+		}
+		// An unanchored glob should still match somewhere in the path.
+		if !strings.ContainsAny(g, "*?[") && strings.Contains(lower, g) {
+			return true
+		}
+	}
+	return false
 }
 
 // GatherQueries discovers all .ql/.qls files under queryDirs that match langs.

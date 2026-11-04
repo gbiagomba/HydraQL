@@ -17,6 +17,17 @@ import (
 // the query path expands to.
 var evalLineRe = regexp.MustCompile(`^\[(\d+)/(\d+) eval `)
 
+// bqrsNameRe pulls the rule name out of an eval line, which ends with the
+// results file it just wrote:
+//
+//	[1/25 eval 124ms] Evaluation done; writing results to
+//	codeql/javascript-queries/Expressions/BitwiseSignCheck.bqrs.
+//
+// Only completions carry a name, so this identifies the rule *before* the one
+// a run is currently stuck on. That is still far more useful than naming only
+// the suite, which is all a timeout used to report.
+var bqrsNameRe = regexp.MustCompile(`([^/\\ ]+)\.bqrs`)
+
 // Progress tracks how many of a run's rules have been evaluated.
 //
 // The count comes from two sources that have to agree. CodeQL reports each
@@ -37,11 +48,13 @@ type Progress struct {
 	done     int
 	doneJobs int
 	running  int
-	jobSeen  map[string]int // job -> rules counted so far
-	jobTotal map[string]int // job -> rules it expands to
+	jobSeen  map[string]int    // job -> rules counted so far
+	jobTotal map[string]int    // job -> rules it expands to
+	jobRule  map[string]string // job -> last completed rule name
 
-	stop chan struct{}
-	wg   sync.WaitGroup
+	stop     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
 // NewProgress builds a tracker. totalRules may be zero when the rule counts
@@ -56,6 +69,7 @@ func NewProgress(totalJobs, totalRules int, enabled, verbose bool) *Progress {
 		start:      time.Now(),
 		jobSeen:    map[string]int{},
 		jobTotal:   map[string]int{},
+		jobRule:    map[string]string{},
 		stop:       make(chan struct{}),
 	}
 }
@@ -89,17 +103,32 @@ func (p *Progress) SetJobRules(job string, rules int) {
 	p.jobTotal[job] = rules
 }
 
-// observe records that a job has reached rule n of total.
-func (p *Progress) observe(job string, n, total int) {
+// observe records that a job has reached rule n of total, and which rule it
+// just finished.
+func (p *Progress) observe(job string, n, total int, rule string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if total > 0 {
 		p.jobTotal[job] = total
 	}
+	if rule != "" {
+		p.jobRule[job] = rule
+	}
 	if n > p.jobSeen[job] {
 		p.done += n - p.jobSeen[job]
 		p.jobSeen[job] = n
 	}
+}
+
+// LastRule reports how far a job got and the last rule it finished, for a
+// timeout message that names something actionable.
+func (p *Progress) LastRule(job string) (rule string, position, total int) {
+	if p == nil {
+		return "", 0, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.jobRule[job], p.jobSeen[job], p.jobTotal[job]
 }
 
 // FinishJob reconciles a job to its full rule count, covering the rules CodeQL
@@ -149,7 +178,11 @@ func (w *ProgressWriter) Write(b []byte) (int, error) {
 		if m := evalLineRe.FindStringSubmatch(line); m != nil {
 			n, _ := strconv.Atoi(m[1])
 			total, _ := strconv.Atoi(m[2])
-			w.progress.observe(w.job, n, total)
+			rule := ""
+			if nm := bqrsNameRe.FindStringSubmatch(line); nm != nil {
+				rule = nm[1]
+			}
+			w.progress.observe(w.job, n, total, rule)
 		}
 	}
 	// Do not let a pathological line grow without bound.
@@ -185,13 +218,21 @@ func (p *Progress) Start() {
 	}()
 }
 
-// Stop ends rendering and prints a final line.
+// Stop ends rendering.
+//
+// It is safe to call more than once and from several goroutines: main stops the
+// tracker both through a defer, which covers early exits, and explicitly before
+// the summary prints, and the signal handler can reach it as well. An unguarded
+// close panicked with "close of closed channel" on the second call, after the
+// reports had already been written, so a finished run exited as a crash.
 func (p *Progress) Stop() {
 	if p == nil || !p.enabled {
 		return
 	}
-	close(p.stop)
-	p.wg.Wait()
+	p.stopOnce.Do(func() {
+		close(p.stop)
+		p.wg.Wait()
+	})
 }
 
 func (p *Progress) clear() {
