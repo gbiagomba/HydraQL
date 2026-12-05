@@ -2,7 +2,17 @@
 
 All notable changes to **HydraQL** will be documented in this file.
 
-## [2.12.0] - 2026-11-04
+## [2.12.1] - 2026-12-04
+### Documentation
+- **Added a Troubleshooting section to the README**, led by the failure that prompted it: a query checkout newer than the installed CodeQL CLI. Queries and the CLI ship together, so a checkout well ahead of the CLI uses library versions and data-extension schemas it cannot parse. One real instance had CLI 2.25.6 against a checkout 4,992 commits ahead whose newest tag was 2.27.6, and all 12 suites in the run failed, in two different ways:
+  ```
+  ERROR: Invalid data extension file: Cannot deserialize value of type ArrayNode from String value
+  A fatal error occurred: The QL pack 'codeql/javascript-queries' ... cannot be found.
+  ```
+  The section gives the commands to measure the gap and both ways to close it, and covers missing pack dependencies, a single `.qls` whose language cannot be inferred from its path, and how to tell a slow rule from a stuck one.
+- Clarified that `codeql pack install` installs a pack's **own** dependencies, so it cannot fetch a different pack that a suite merely references. That case is version alignment, not a missing dependency, and is worth distinguishing because the error text looks the same.
+
+## [2.12.0] - 2026-12-04
 
 Investigating a scan that appeared to hang on one rule for 11 hours. It was not
 hung: `DecompressionBombs.ql`, from the 126-rule

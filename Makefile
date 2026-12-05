@@ -1,5 +1,5 @@
 # ===== HydraQL Makefile =====
-VERSION       ?= 2.12.0
+VERSION       ?= 2.12.1
 
 # ---- Go ----
 GO            ?= go

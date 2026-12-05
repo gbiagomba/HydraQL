@@ -21,6 +21,7 @@ Born from the need to scale CodeQL analysis across large, multi-language codebas
   - [Makefile Run Targets](#makefile-run-targets)
   - [Docker](#docker)
   - [Python Legacy](#python-legacy)
+- [Troubleshooting](#troubleshooting)
 - [Usage](#usage)
   - [Database Layouts](#database-layouts)
   - [Flag Reference](#flag-reference)
@@ -787,6 +788,103 @@ docker run --rm \
 ```
 
 ---
+
+## Troubleshooting
+
+### Every query fails, and the reports are empty
+
+HydraQL says so plainly and exits non-zero:
+
+```
+Failed queries:          12 (see hydraql_failures.log)
+✖ Every query failed; the reports are empty.
+   First cause: ERROR: Invalid data extension file: Cannot deserialize value of type ArrayNode ...
+```
+
+The first cause is the thing to read. In practice it is almost always one of the
+three below.
+
+### Your query checkout is newer than your CodeQL CLI
+
+This is the most common cause, and it appears after a routine `git pull` of a
+query repository. Two different errors come from it:
+
+```
+ERROR: Invalid data extension file: Cannot deserialize value of type ArrayNode from String value
+  (~/Git/codeql/javascript/ql/lib/ext/default-threat-models-fixup.model.json:9,9-9)
+
+A fatal error occurred: The QL pack 'codeql/javascript-queries' which is referenced from
+  .../javascript-audit.qls cannot be found.
+```
+
+Queries and the CLI are released together, so a checkout well ahead of the
+installed CLI uses library versions and data-extension schemas it cannot parse.
+Check the gap:
+
+```bash
+codeql version --format=terse                       # e.g. 2.25.6
+git -C ~/Git/codeql rev-list --count codeql-cli/v2.25.6..main
+git -C ~/Git/codeql tag -l 'codeql-cli/v*' | sort -V | tail -3
+```
+
+A real instance: CLI 2.25.6 against a checkout 4,992 commits ahead, whose
+newest tag was 2.27.6. Every one of 12 suites failed. Pick either side:
+
+```bash
+# pin the queries to the installed CLI, instant and reversible
+git -C ~/Git/codeql checkout codeql-cli/v2.25.6
+
+# or move the CLI up to the checkout
+brew upgrade codeql
+```
+
+Keep them aligned whenever you update either.
+
+### A query pack's dependencies are missing
+
+```
+A fatal error occurred: The QL pack 'codeql/javascript-all' ... cannot be found.
+```
+
+HydraQL installs the pack and retries by itself, and `--pack-install` does it up
+front. By hand, install the pack that *owns* the query, which is the nearest
+directory above it holding a `qlpack.yml`:
+
+```bash
+codeql pack install ~/Git/codeql/javascript/ql/src
+codeql pack install ~/Git/CodeQL-Community-Packs/javascript/src
+```
+
+Note that this installs a pack's own dependencies. It does not fetch a
+*different* pack that a suite happens to reference, so a suite in one repository
+pointing at `codeql/javascript-queries` in another is a version-alignment
+problem, not a missing-dependency one.
+
+### A single suite passed to `-q` finds no queries
+
+```
+No queries found; exiting.
+ Searched in:
+  - /tmp/mysuite.qls
+```
+
+A `.qls` has no `import` line, so its language is inferred from its path. Keep
+the suite under a directory naming its language (`.../javascript/mysuite.qls`),
+or pass the directory instead.
+
+### A run looks stuck on one rule
+
+Usually it is working rather than stuck. Check before assuming:
+
+```bash
+ps -eo pid,ppid,stat,%cpu,etime,args | grep '[c]odeql database analyze'
+```
+
+State `R` at ~100% CPU means it is evaluating. A rule can legitimately run for
+hours against a large database, and experimental suites are where the expensive
+ones live, so `--exclude-query '*-experimental.qls'` is often the answer. A
+process whose parent is `1` is an orphan from an earlier killed run and is
+competing for CPU; see [Interrupting a run](#interrupting-a-run).
 
 ## CI / Release
 

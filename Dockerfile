@@ -23,6 +23,10 @@ RUN CGO_ENABLED=0 go build \
 # ---- final ----
 FROM debian:bookworm-slim AS final
 
+# Queries and the CLI are released together, so a query checkout mounted into
+# this image must match CODEQL_VERSION. A checkout ahead of the CLI fails every
+# query with unparseable data extensions or unresolvable packs; see
+# Troubleshooting in the README.
 ARG CODEQL_VERSION=2.25.6
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
